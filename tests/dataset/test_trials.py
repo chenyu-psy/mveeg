@@ -81,7 +81,6 @@ def test_schema_explains_pandas_integer_columns_with_missing_values():
     [
         ({"rt": "float"}, "'age' is in subject 001 but not in 002"),
         ({"age": None, "rt": "float", "sex": "text"}, "'sex' is in subject 002 but not in 001"),
-        ({"rt": "float", "age": None}, "different order"),
     ],
 )
 def test_schema_requires_identical_columns(second, message):
@@ -130,3 +129,13 @@ def test_trial_table_round_trip_keeps_types_and_text(tmp_path):
 def test_canonicalize_requires_schema_columns():
     with pytest.raises(ValueError, match="do not match the schema"):
         canonicalize(trial_frame(a=[1]), {"b": "integer"})
+
+
+def test_schema_accepts_another_column_order_and_reads_back_in_schema_order():
+    schema = merge_subject_types(
+        {"002": {"rt": "float", "age": None}, "001": {"age": "integer", "rt": "float"}}
+    )
+
+    assert list(schema) == ["age", "rt"]
+    reordered = canonicalize(trial_frame(rt=[0.5], age=[20]), schema)
+    assert list(reordered.columns) == ["subject_index", "epoch_index", "age", "rt"]

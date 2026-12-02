@@ -63,7 +63,8 @@ values are rejected; convert them first, for example to text.
 All subjects in a dataset must satisfy the same schema, checked when the
 dataset is built:
 
-- the same trial columns in the same order;
+- the same trial columns. Their order may differ between subjects; every
+  subject is read back in the dataset's recorded order;
 - the same type in every subject that has values in a column. A column with
   no values in a subject is untyped there and matches any type;
 - names that are unique ignoring case (`SetSize` and `setsize` cannot both

@@ -3,7 +3,7 @@
 A subject's trial table holds one row per epoch: the identity columns followed
 by the experiment's trial columns. Each trial column has one logical type,
 taken from its pandas dtype and never inferred from its values. Every subject
-in a dataset has the same trial columns in the same order, and every subject
+in a dataset has the same trial columns, read back in one dataset order, and every subject
 with values in a column agrees on its type. A column without values in a
 subject is untyped there.
 """
@@ -113,9 +113,12 @@ def subject_types(frame: pd.DataFrame, *, context: str) -> SubjectTypes:
 def merge_subject_types(subjects: Mapping[str, SubjectTypes]) -> SubjectTypes:
     """Combine subject types into one dataset schema, or raise on disagreement.
 
-    Subjects must list the same columns in the same order. A column's type is
-    the type shared by every subject with values in it; it stays ``None``
-    when no subject has values. The result does not depend on subject order.
+    Subjects must have the same columns; their order may differ (raw
+    preprocessing adds event-time columns in the order events first occur),
+    and the schema keeps the order of the lowest subject index. A column's
+    type is the type shared by every subject with values in it; it stays
+    ``None`` when no subject has values. The result does not depend on build
+    order.
     """
 
     if not subjects:
@@ -125,7 +128,7 @@ def merge_subject_types(subjects: Mapping[str, SubjectTypes]) -> SubjectTypes:
     reference_names = list(reference)
     for subject, types in items[1:]:
         names = list(types)
-        if names == reference_names:
+        if set(names) == set(reference_names):
             continue
         missing = [name for name in reference_names if name not in types]
         extra = [name for name in names if name not in reference]
@@ -139,11 +142,6 @@ def merge_subject_types(subjects: Mapping[str, SubjectTypes]) -> SubjectTypes:
                 f"Trial column {extra[0]!r} is in subject {subject} but not in "
                 f"{reference_subject}. All subjects must have the same columns."
             )
-        raise ValueError(
-            f"Subjects {reference_subject} and {subject} list the same trial columns in a "
-            "different order. All subjects must use one column order."
-        )
-
     schema: SubjectTypes = {}
     for name in reference_names:
         typed = {subject: types[name] for subject, types in items if types[name] is not None}
@@ -193,7 +191,7 @@ _PANDAS_DTYPES = {
 
 
 def canonicalize(frame: pd.DataFrame, schema: SubjectTypes) -> pd.DataFrame:
-    """Return identity plus trial columns cast to the schema's pandas dtypes.
+    """Return identity plus trial columns, in schema order, cast to its pandas dtypes.
 
     Integers and booleans use pandas nullable dtypes, so missing values do not
     turn them into floats; floats use NumPy ``float64`` with ``NaN``. Text uses
@@ -203,8 +201,9 @@ def canonicalize(frame: pd.DataFrame, schema: SubjectTypes) -> pd.DataFrame:
 
     output = normalize_identity(frame, context="trial table")
     names = trial_columns(output)
-    if names != list(schema):
+    if set(names) != set(schema) or len(names) != len(schema):
         raise ValueError(f"Trial table columns {names} do not match the schema {list(schema)}.")
+    output = output.loc[:, [*IDENTITY_COLUMNS, *schema]]
     for name, kind in schema.items():
         column = output[name]
         if kind is None or logical_type(column) is None:
