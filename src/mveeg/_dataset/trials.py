@@ -33,7 +33,7 @@ def logical_type(column: pd.Series) -> str | None:
 
     The type comes from the pandas dtype. Object and categorical columns are
     typed by their Python values (``str``, ``bool``, integers, or reals), not
-    by parsing text, so ``"1801"`` is text.
+    by parsing text, so ``"0042"`` is text.
     """
 
     values = column.dropna()
@@ -81,8 +81,8 @@ def trial_columns(frame: pd.DataFrame) -> list[str]:
 def validate_trial_names(names: Sequence[str], *, context: str) -> None:
     """Require string names that are unique ignoring case and not identity names.
 
-    Result files compare column names ignoring case, so ``SetSize`` and
-    ``setsize`` cannot both be trial columns. Artifact field names are allowed:
+    Result files compare column names ignoring case, so ``RT`` and
+    ``rt`` cannot both be trial columns. Artifact field names are allowed:
     a dataset without an artifact sidecar may define ``final_status`` itself,
     and a clash with a sidecar is rejected when the two are merged.
     """

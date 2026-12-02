@@ -51,7 +51,7 @@ Every trial column has one of four nullable types, recorded in
 
 | Type | Loaded as | Example |
 |---|---|---|
-| `text` | pandas `string` | `"1801"`, `"007"`, `"s"` |
+| `text` | pandas `string` | `"0042"`, `"007"`, `"s"` |
 | `integer` | pandas `Int64` | set size, accuracy with a missing response |
 | `float` | NumPy `float64` | reaction time |
 | `boolean` | pandas `boolean` | `gaze_available` |
@@ -67,7 +67,7 @@ dataset is built:
   subject is read back in the dataset's recorded order;
 - the same type in every subject that has values in a column. A column with
   no values in a subject is untyped there and matches any type;
-- names that are unique ignoring case (`SetSize` and `setsize` cannot both
+- names that are unique ignoring case (`RT` and `rt` cannot both
   exist) and are not `subject_index` or `epoch_index`.
 
 mveeg does not add, drop, rename, or cast trial columns to make subjects

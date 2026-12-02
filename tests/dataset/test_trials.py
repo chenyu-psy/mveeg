@@ -26,7 +26,7 @@ def trial_frame(**columns):
 
 
 def test_logical_type_follows_dtype_not_text_content():
-    assert logical_type(pd.Series(["1801", "007"], name="code")) == "text"
+    assert logical_type(pd.Series(["0042", "007"], name="code")) == "text"
     assert logical_type(pd.Series([1, 2], name="n")) == "integer"
     assert logical_type(pd.Series([1, None], dtype="Int64", name="n")) == "integer"
     assert logical_type(pd.Series([1.0, 2.0], name="x")) == "float"
@@ -45,7 +45,7 @@ def test_logical_type_rejects_unsupported_values():
 @pytest.mark.parametrize(
     ("names", "message"),
     [
-        (["SetSize", "setsize"], "differ only in case"),
+        (["RT", "rt"], "differ only in case"),
         (["epoch_index"], "reserved column"),
         ([""], "non-empty strings"),
     ],
@@ -98,7 +98,7 @@ def test_schema_round_trips_through_provenance_entries():
 
 def test_trial_table_round_trip_keeps_types_and_text(tmp_path):
     frame = trial_frame(
-        code=["1801", "007", None],
+        code=["0042", "007", None],
         n=[1, 2, 3],
         rt=[0.5, np.nan, 1.0],
         ok=[True, False, None],
@@ -111,7 +111,7 @@ def test_trial_table_round_trip_keeps_types_and_text(tmp_path):
     write_trial_table(canonicalize(frame, schema), path)
     loaded = read_trial_table(path, schema)
 
-    assert loaded["code"].tolist()[:2] == ["1801", "007"]
+    assert loaded["code"].tolist()[:2] == ["0042", "007"]
     assert str(loaded["n"].dtype) == "Int64"
     assert str(loaded["age"].dtype) == "Int64"
     assert loaded["age"].isna().all()

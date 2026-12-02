@@ -549,11 +549,11 @@ def test_dataset_keeps_digit_text_after_saving(tmp_path) -> None:
     output = tmp_path / "prepared"
     dataset = (
         init_external(subject_index="4001", data=_epochs(2))
-        .merge_metadata(pd.DataFrame({"source_experiment": ["1801", "007"]}))
+        .merge_metadata(pd.DataFrame({"block_code": ["0042", "007"]}))
         .build_epochs(output, task="task")
     )
 
-    assert dataset.load_epochs("4001").metadata["source_experiment"].tolist() == ["1801", "007"]
+    assert dataset.load_epochs("4001").metadata["block_code"].tolist() == ["0042", "007"]
 
 
 def test_dataset_rejects_subjects_with_different_columns_or_types(tmp_path) -> None:
@@ -580,9 +580,9 @@ def test_dataset_rejects_subjects_with_different_columns_or_types(tmp_path) -> N
 
 
 def test_dataset_rejects_trial_columns_differing_only_in_case(tmp_path) -> None:
-    with pytest.raises(ValueError, match="'setsize' and 'SetSize' differ only in case"):
+    with pytest.raises(ValueError, match="'rt' and 'RT' differ only in case"):
         init_external(subject_index="4001", data=_epochs(2)).merge_metadata(
-            pd.DataFrame({"setsize": [1, 2], "SetSize": [1, 2]})
+            pd.DataFrame({"rt": [0.5, 0.6], "RT": [0.5, 0.6]})
         ).build_epochs(tmp_path / "prepared", task="task")
 
 

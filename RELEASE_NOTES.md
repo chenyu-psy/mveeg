@@ -6,7 +6,7 @@
   as typed Parquet (`sub-<id>_task-<task>_trials.parquet`, manifest column
   `trials_path`), replacing `events.tsv`; the FIF metadata keeps only
   `subject_index` and `epoch_index`; subject files sit directly in `sub-<id>/`
-  without an `eeg/` folder. Text such as `"1801"` or `"007"` now survives saving
+  without an `eeg/` folder. Text such as `"0042"` or `"007"` now survives saving
   (schema 2 read it back as a number and then rejected its own dataset).
   Schema 2 datasets are rejected; convert each root once with
   `mveeg._dataset.migrate.migrate_schema2(root)` (prepared before preprocessed),

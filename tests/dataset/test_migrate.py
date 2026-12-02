@@ -28,7 +28,7 @@ def _schema2_root(root: Path, *, stage: str, source: Path | None = None) -> Path
             {
                 "subject_index": [subject] * 2,
                 "epoch_index": [0, 1],
-                "source_code": ["1801", "007"],
+                "source_code": ["0042", "007"],
                 "value": FLOATS,
                 "count": [1, 2],
             }
@@ -104,7 +104,7 @@ def test_conversion_keeps_text_floats_and_drops_eeg_folders(roots):
 
     dataset = open_pipeline(prepared)
     metadata = dataset.load_epochs("001").metadata
-    assert metadata["source_code"].tolist() == ["1801", "007"]
+    assert metadata["source_code"].tolist() == ["0042", "007"]
     assert metadata["value"].tolist() == FLOATS
     assert str(metadata["count"].dtype) == "Int64"
     assert not list(prepared.glob("sub-*/eeg"))

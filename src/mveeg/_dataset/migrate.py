@@ -51,7 +51,7 @@ def migrate_schema2(root: str | Path) -> Path:
     """Convert one schema 2 dataset root in place and return its path.
 
     Trial values come from ``events.tsv`` and column types from the FIF
-    metadata, which kept text such as ``"1801"`` as text. Artifact sidecars,
+    metadata, which kept text such as ``"0042"`` as text. Artifact sidecars,
     AutoReject state, and ``subject_selection.tsv`` are kept unchanged. A
     preprocessed root gets fresh input fingerprints from its converted source,
     so ``recompute="changed"`` does not treat every subject as changed.

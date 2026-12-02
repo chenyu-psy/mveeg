@@ -173,8 +173,6 @@ def test_trial_types_must_match_the_saved_trials_table(tmp_path):
 
 
 def test_result_trial_columns_must_be_unique_ignoring_case(tmp_path):
-    trials = pd.DataFrame(
-        {"subject_index": ["001"], "epoch_index": [0], "setsize": [1], "SetSize": [1]}
-    )
+    trials = pd.DataFrame({"subject_index": ["001"], "epoch_index": [0], "rt": [0.5], "RT": [0.5]})
     with pytest.raises(ValueError, match="differ only in case"):
         require_matching_trial_types(tmp_path / "results.duckdb", trials)

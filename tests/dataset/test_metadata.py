@@ -117,8 +117,8 @@ def test_dataset_loader_keeps_exact_floats_and_digit_text(tmp_path):
     epochs, metadata = load_subject_epochs_and_metadata(root, "001", preload=False)
 
     assert metadata["continuous_value"].tolist() == CONTINUOUS_VALUES
-    assert metadata["source_code"].tolist() == ["1801", "007", "1801", "007"]
-    assert epochs.metadata["source_code"].tolist() == ["1801", "007", "1801", "007"]
+    assert metadata["source_code"].tolist() == ["0042", "007", "0042", "007"]
+    assert epochs.metadata["source_code"].tolist() == ["0042", "007", "0042", "007"]
 
 
 def test_saved_epochs_hold_only_identity_metadata(tmp_path):
@@ -168,7 +168,7 @@ def _write_dataset(tmp_path: Path) -> Path:
             {
                 "raw_condition": ["A", "B", "A", "B"],
                 "continuous_value": CONTINUOUS_VALUES,
-                "source_code": ["1801", "007", "1801", "007"],
+                "source_code": ["0042", "007", "0042", "007"],
             }
         )
     )
