@@ -86,7 +86,7 @@ def _preprocess_epochs(
         for subject_index in source.subject_indices:
             source_paths = [
                 source.path_for_subject(subject_index, kind)
-                for kind in ("epochs", "events", "eeg_json")
+                for kind in ("epochs", "trials", "eeg_json")
             ]
             input_fingerprint = fingerprint_files(source_paths, root=source.root)
             saved_quality_path = quality_state_path(output_dir, subject_index, source.task)
@@ -330,7 +330,6 @@ def quality_state_path(
     return (
         Path(root).expanduser().resolve()
         / f"sub-{subject}"
-        / "eeg"
         / f"sub-{subject}_task-{task}_desc-autoreject.npz"
     )
 

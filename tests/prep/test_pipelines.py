@@ -388,11 +388,14 @@ def test_external_pipeline_writes_standard_dataset(tmp_path) -> None:
     assert list(dataset.manifest.columns) == MANIFEST_COLUMNS
     assert dataset.subject_indices == ("4001",)
     assert dataset.path_for_subject("sub4001").name == "sub-4001_task-exp4_desc-prepared_epo.fif"
+    # One folder per subject, without a BIDS-style eeg/ level.
+    assert dataset.path_for_subject("4001").parent == output.resolve() / "sub-4001"
     assert (
         dataset.path_for_subject("4001", "artifacts").name
         == "sub-4001_task-exp4_desc-artifacts.tsv"
     )
-    assert dataset.path_for_subject("4001", "events").exists()
+    assert dataset.path_for_subject("4001", "trials").name == "sub-4001_task-exp4_trials.parquet"
+    assert dataset.path_for_subject("4001", "trials").exists()
     saved = dataset.load_epochs("4001")
     assert saved.metadata["subject_index"].astype(str).tolist() == ["4001", "4001"]
     assert saved.metadata["epoch_index"].tolist() == [0, 1]
@@ -401,7 +404,14 @@ def test_external_pipeline_writes_standard_dataset(tmp_path) -> None:
         0.8275291992661313,
         0.5481671573183453,
     ]
-    assert json.loads((output / "provenance.json").read_text())["stage"] == "prepared"
+    provenance = json.loads((output / "provenance.json").read_text())
+    assert provenance["stage"] == "prepared"
+    assert provenance["trial_columns"] == [
+        {"name": "trial_type", "type": "text"},
+        {"name": "score", "type": "integer"},
+        {"name": "continuous_value", "type": "float"},
+        {"name": "centered", "type": "float"},
+    ]
     assert open_pipeline(output).subject_indices == ("4001",)
 
 
@@ -535,20 +545,45 @@ def test_preprocessed_dataset_cannot_configure_gaze(tmp_path) -> None:
         )
 
 
-def test_dataset_load_epochs_validates_events_metadata_mirror(tmp_path) -> None:
+def test_dataset_keeps_digit_text_after_saving(tmp_path) -> None:
     output = tmp_path / "prepared"
     dataset = (
         init_external(subject_index="4001", data=_epochs(2))
-        .merge_metadata(pd.DataFrame({"condition": ["a", "b"]}))
+        .merge_metadata(pd.DataFrame({"block_code": ["0042", "007"]}))
         .build_epochs(output, task="task")
     )
-    events_path = dataset.path_for_subject("4001", "events")
-    events = pd.read_csv(events_path, sep="\t")
-    events.loc[1, "condition"] = "changed"
-    events.to_csv(events_path, sep="\t", index=False)
 
-    with pytest.raises(ValueError, match="same values in the same trial order"):
-        dataset.load_epochs("4001")
+    assert dataset.load_epochs("4001").metadata["block_code"].tolist() == ["0042", "007"]
+
+
+def test_dataset_rejects_subjects_with_different_columns_or_types(tmp_path) -> None:
+    output = tmp_path / "prepared"
+    init_external(subject_index="4001", data=_epochs(2)).merge_metadata(
+        pd.DataFrame({"resp": ["s", "d"], "age": [np.nan, np.nan]})
+    ).build_epochs(output, task="task")
+
+    with pytest.raises(ValueError, match="'resp' has inconsistent types: integer in 4002"):
+        init_external(subject_index="4002", data=_epochs(2)).merge_metadata(
+            pd.DataFrame({"resp": [1, 2], "age": [20, 21]})
+        ).build_epochs(output, task="task")
+    with pytest.raises(ValueError, match="'age' is in subject 4001 but not in 4002"):
+        init_external(subject_index="4002", data=_epochs(2)).merge_metadata(
+            pd.DataFrame({"resp": ["s", "d"]})
+        ).build_epochs(output, task="task")
+
+    init_external(subject_index="4002", data=_epochs(2)).merge_metadata(
+        pd.DataFrame({"resp": ["s", "d"], "age": [20, 21]})
+    ).build_epochs(output, task="task")
+    dataset = open_pipeline(output)
+    assert dataset.subject_indices == ("4001", "4002")
+    assert str(dataset.load_epochs("4001").metadata["age"].dtype) == "Int64"
+
+
+def test_dataset_rejects_trial_columns_differing_only_in_case(tmp_path) -> None:
+    with pytest.raises(ValueError, match="'rt' and 'RT' differ only in case"):
+        init_external(subject_index="4001", data=_epochs(2)).merge_metadata(
+            pd.DataFrame({"rt": [0.5, 0.6], "RT": [0.5, 0.6]})
+        ).build_epochs(tmp_path / "prepared", task="task")
 
 
 def test_external_dataset_rejects_partial_global_rebuild(tmp_path) -> None:
@@ -606,14 +641,14 @@ def test_raw_changed_uses_actual_transformed_metadata_values(tmp_path) -> None:
 
 
 def test_reuse_requires_all_manifest_files(tmp_path) -> None:
-    """Missing events or signal-sidecar files cannot be reported as reused."""
+    """Missing trial-table or signal-sidecar files cannot be reported as reused."""
     output = tmp_path / "prepared"
     pipeline = init_external(subject_index="4001", data=np.zeros((2, 1, 10))).make_epochs(
         sampling_rate=100, ch_names=["Cz"]
     )
     dataset = pipeline.build_epochs(output, task="task")
-    dataset.path_for_subject("4001", "events").unlink()
-    with pytest.raises(FileNotFoundError, match="events_path"):
+    dataset.path_for_subject("4001", "trials").unlink()
+    with pytest.raises(FileNotFoundError, match="trials_path"):
         pipeline.build_epochs(output, task="task", recompute="never")
 
 
@@ -695,6 +730,54 @@ def test_raw_behavior_stacks_block_files_in_sorted_order(tmp_path) -> None:
     pipeline.align_behavior()
     with pytest.raises(ValueError, match="different columns"):
         pipeline.build_epochs(tmp_path / "prepared2", task="task")
+
+
+def test_raw_behavior_integer_with_missing_value_stays_integer(tmp_path) -> None:
+    """A missing response does not make one subject's integer column float."""
+    input_dir = tmp_path / "raw"
+    for subject, rows in (("4001", "1,1\n2,0\n3,1\n"), ("4002", "1,1\n2,\n3,0\n")):
+        _write_raw_subject(input_dir, subject, n_events=3)
+        (input_dir / f"sub{subject}" / f"sub{subject}_beh.csv").write_text("trial,acc\n" + rows)
+
+    pipeline = init_pipeline(input_dir)
+    pipeline.load_eeg("*_raw.fif")
+    pipeline.load_behavior("*_beh.csv")
+    pipeline.make_epochs(event_id={"stim": 1}, time_window=(-0.1, 0.2))
+    pipeline.align_behavior()
+    dataset = pipeline.build_epochs(tmp_path / "prepared", task="task", progress=False)
+
+    acc = dataset.load_epochs("4002").metadata["acc"]
+    assert str(acc.dtype) == "Int64"
+    assert acc.isna().tolist() == [False, True, False]
+
+
+def test_raw_behavior_columns_keep_listed_columns_in_order(tmp_path) -> None:
+    """columns= selects behavior columns; a listed column must exist for every subject."""
+    input_dir = tmp_path / "raw"
+    _write_raw_subject(input_dir, "4001", n_events=2)
+    (input_dir / "sub4001" / "sub4001_beh.csv").write_text("trial,acc,note\n1,1,a\n2,0,b\n")
+
+    def build(columns, output):
+        pipeline = init_pipeline(input_dir)
+        pipeline.load_eeg("*_raw.fif")
+        pipeline.load_behavior("*_beh.csv", columns=columns)
+        pipeline.make_epochs(event_id={"stim": 1}, time_window=(-0.1, 0.2))
+        pipeline.align_behavior()
+        return pipeline.build_epochs(tmp_path / output, task="task", progress=False)
+
+    metadata = build(["acc", "trial"], "selected").load_epochs("4001").metadata
+    assert "note" not in metadata.columns
+    assert metadata.columns.tolist().index("acc") < metadata.columns.tolist().index("trial")
+    with pytest.raises(ValueError, match="'age' listed in load_behavior.*sub4001"):
+        build(["trial", "age"], "missing")
+    with pytest.raises(ValueError, match="must not repeat"):
+        init_pipeline(input_dir).load_behavior("*_beh.csv", columns=["acc", "acc"])
+
+
+def test_raw_behavior_without_columns_keeps_the_pipeline_fingerprint(tmp_path) -> None:
+    """Existing pipelines without columns= keep their saved fingerprint."""
+    pipeline = init_pipeline(tmp_path).load_behavior("*_beh.csv")
+    assert "columns" not in pipeline._pipeline_spec()["load_behavior"]
 
 
 def test_raw_build_progress_tracks_selected_and_reused(tmp_path, monkeypatch) -> None:

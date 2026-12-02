@@ -34,6 +34,12 @@ staged preprocessing datasets are aborted before the error is raised.
 analysis-specific role columns. Remaining experimental metadata is dynamic and
 preserves its post-transform order. Decoding may restrict these dynamic columns
 with `store_metadata`; the fixed identity and role columns remain unchanged.
+Column types follow the dataset's [trial table](dataset.md#trial-table). Before
+fitting each subject, encoding and decoding check its trial rows against the
+saved `trials` table: names must be unique ignoring case, and every column must
+keep the type earlier subjects saved, including columns added by
+`transform_metadata()`. A mismatch stops that subject before any model work
+instead of being cast when the rows are inserted.
 
 Scientific result tables have explicit, analysis-specific columns and order.
 Writers reject missing, extra, or reordered fixed columns. Support tables such

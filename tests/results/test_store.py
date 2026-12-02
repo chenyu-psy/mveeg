@@ -1,6 +1,7 @@
 """Shared mechanical result-store contracts."""
 
 import duckdb
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -13,6 +14,7 @@ from mveeg._results.store import (
     normalize_result_path,
     require_columns,
     require_equal_frame,
+    require_matching_trial_types,
     subject_state,
 )
 
@@ -156,3 +158,21 @@ def test_result_path_appends_duckdb_suffix(tmp_path):
     assert normalize_result_path(tmp_path / "load.duckdb", analysis="decoding").name == (
         "load.duckdb"
     )
+
+
+def test_trial_types_must_match_the_saved_trials_table(tmp_path):
+    path = tmp_path / "results.duckdb"
+    saved = pd.DataFrame({"subject_index": ["001"], "epoch_index": [0], "load": [1.0]})
+    with duckdb.connect(str(path)) as connection:
+        insert_frame(connection, "trials", saved)
+
+    require_matching_trial_types(path, saved.assign(subject_index="002"))
+    require_matching_trial_types(path, saved.assign(load=np.nan))
+    with pytest.raises(ValueError, match="'load' is integer for this subject but float"):
+        require_matching_trial_types(path, saved.assign(load=1))
+
+
+def test_result_trial_columns_must_be_unique_ignoring_case(tmp_path):
+    trials = pd.DataFrame({"subject_index": ["001"], "epoch_index": [0], "rt": [0.5], "RT": [0.5]})
+    with pytest.raises(ValueError, match="differ only in case"):
+        require_matching_trial_types(tmp_path / "results.duckdb", trials)

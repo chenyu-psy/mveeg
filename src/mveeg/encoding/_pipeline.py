@@ -24,7 +24,11 @@ from .._dataset.manifest import (
 from .._dataset.metadata import assign_metadata_variables, validate_metadata_variables
 from .._dataset.selection import read_subject_selection
 from .._provenance import fingerprint, fingerprint_files, settings_fingerprint
-from .._results.store import delete_subject, update_analysis_fingerprint
+from .._results.store import (
+    delete_subject,
+    require_matching_trial_types,
+    update_analysis_fingerprint,
+)
 from .._values import is_value_list, value_list
 from ._analysis import SubjectEncoding, encode_subject
 from ._prepare import (
@@ -356,6 +360,7 @@ class EncodingPipeline:
             phase = "preparation"
             try:
                 prepared = prepare(subject)
+                require_matching_trial_types(path, prepared["trials"])
                 phase = "model fitting"
                 encoded = fit(subject, prepared)
                 references = encoded.tables.get("expression_references")

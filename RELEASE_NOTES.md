@@ -2,6 +2,27 @@
 
 ## Changed
 
+- **Breaking:** dataset schema 3. Each subject's trial table is stored once,
+  as typed Parquet (`sub-<id>_task-<task>_trials.parquet`, manifest column
+  `trials_path`), replacing `events.tsv`; the FIF metadata keeps only
+  `subject_index` and `epoch_index`; subject files sit directly in `sub-<id>/`
+  without an `eeg/` folder. Text such as `"0042"` or `"007"` now survives saving
+  (schema 2 read it back as a number and then rejected its own dataset).
+  Schema 2 datasets are rejected; convert each root once with
+  `mveeg._dataset.migrate.migrate_schema2(root)` (prepared before preprocessed),
+  which keeps artifact sidecars and manual review decisions and recomputes
+  nothing. Saved result files stay valid; `recompute="changed"` refits each
+  subject once afterwards because dataset files changed.
+- **Breaking:** all subjects in a dataset must have the same trial columns,
+  in the same order, with one type per column, and names unique ignoring case.
+  Builds stop at the first disagreement and name both sides, instead of failing
+  later during encoding or decoding. Integer and boolean trial columns load as
+  pandas nullable dtypes (`Int64`, `boolean`), so a missing value no longer
+  turns them into floats; raw preprocessing reads behavior files the same way.
+  Code that relied on `NaN > 0` being `False` now sees a missing value.
+- Encoding and decoding check each subject's trial rows against the saved
+  `trials` table before fitting.
+
 - **Breaking:** encoding result files written by earlier releases must be
   recomputed with `recompute="all"`. Running an existing script against one
   reports incompatible analysis settings, because the analysis configuration
@@ -25,6 +46,9 @@
 
 ## New
 
+- `load_behavior(..., columns=[...])` keeps only the listed behavior columns,
+  in that order (default: all columns). A listed column missing from a
+  subject's files stops the build.
 - Add explicit `setup_model(method="orthogonal", weights=...)` for denoised
   condition-space decomposition with theoretical-orthogonal residual patterns.
   The orthogonal method defaults to an
