@@ -32,12 +32,13 @@ class DatasetPipeline:
         self.root = Path(root).expanduser().resolve()
         recover_transaction(self.root)
         self.run_summary = run_summary
+        # Check the format first, so an older dataset gets the conversion message.
+        provenance = read_json(self.root / "provenance.json")
+        validate_schema_version(provenance)
         self._manifest = read_manifest(self.root)
         if len(self._manifest) == 0:
             raise ValueError(f"Dataset manifest is empty: {self.root / 'manifest.tsv'}.")
-        provenance = read_json(self.root / "provenance.json")
         description = read_json(self.root / "dataset_description.json")
-        validate_schema_version(provenance)
         manifest_fingerprint = single_value(self._manifest, "pipeline_fingerprint")
         if provenance.get("pipeline_fingerprint") != manifest_fingerprint:
             raise ValueError("Manifest and provenance contain different pipeline fingerprints.")

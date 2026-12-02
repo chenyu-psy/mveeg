@@ -110,12 +110,12 @@ def load_validated_manifest(root: str | Path) -> pd.DataFrame:
     """Validate the complete dataset contract without loading signal data."""
 
     root = Path(root).expanduser().resolve()
+    provenance = read_json(root / "provenance.json")
+    validate_schema_version(provenance)
     manifest = read_manifest(root)
     if len(manifest) == 0:
         raise ValueError(f"Dataset manifest is empty: {root / 'manifest.tsv'}.")
-    provenance = read_json(root / "provenance.json")
     description = read_json(root / "dataset_description.json")
-    validate_schema_version(provenance)
     task = single_value(manifest, "task")
     stage = single_value(manifest, "stage")
     pipeline_fingerprint = single_value(manifest, "pipeline_fingerprint")
