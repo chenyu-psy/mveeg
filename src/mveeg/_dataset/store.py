@@ -27,6 +27,15 @@ from .manifest import (
     single_value,
     validate_entity,
 )
+from .trials import (
+    SubjectTypes,
+    canonicalize,
+    merge_subject_types,
+    schema_entries,
+    stored_subject_types,
+    subject_types,
+    write_trial_table,
+)
 
 RECOMPUTE_VALUES = {"never", "changed", "all"}
 
@@ -64,6 +73,7 @@ class DatasetBuilder:
         self.summary: list[dict[str, object]] = []
         self._preserve_root_metadata = False
         self._force_all = False
+        self._written_types: dict[str, SubjectTypes] = {}
 
         if len(self.manifest):
             if single_value(self.manifest, "task") != self.task:
@@ -100,7 +110,7 @@ class DatasetBuilder:
                     "Pipeline configuration changed, so recompute='never' cannot add subjects."
                 )
             return True
-        for column in ("epochs_path", "events_path", "eeg_json_path"):
+        for column in ("epochs_path", "trials_path", "eeg_json_path"):
             saved_path = self.root / str(previous.iloc[0][column])
             if not saved_path.exists():
                 raise FileNotFoundError(
@@ -166,8 +176,15 @@ class DatasetBuilder:
         write_root = self._write_root()
         absolute = {name: write_root / value for name, value in relative.items()}
         absolute["epochs_path"].parent.mkdir(parents=True, exist_ok=True)
-        write_epochs_atomic(epochs, absolute["epochs_path"])
-        write_table_atomic(epochs.metadata, absolute["events_path"])
+        if epochs.metadata is None:
+            raise ValueError(f"Subject {subject}: epochs have no trial metadata.")
+        types = subject_types(epochs.metadata, context=f"Subject {subject} trial table")
+        # Check against subjects written in this build now, so a long build stops
+        # at the first disagreement; reused subjects are checked in finish().
+        merge_subject_types({**self._written_types, subject: types})
+        self._written_types[subject] = types
+        write_trials_atomic(canonicalize(epochs.metadata, types), absolute["trials_path"])
+        write_epochs_identity_atomic(epochs, absolute["epochs_path"])
         channel_types = epochs.get_channel_types()
         write_json_atomic(
             {
@@ -187,7 +204,7 @@ class DatasetBuilder:
             "task": self.task,
             "stage": self.stage,
             "epochs_path": relative["epochs_path"],
-            "events_path": relative["events_path"],
+            "trials_path": relative["trials_path"],
             "eeg_json_path": relative["eeg_json_path"],
             "artifacts_path": "",
             "input_fingerprint": input_fingerprint,
@@ -215,6 +232,7 @@ class DatasetBuilder:
         if self._had_manifest and not any(row["status"] == "written" for row in self.summary):
             self.abort()
             return pd.DataFrame(self.summary)
+        trial_schema = self._trial_schema()
         write_root = self._write_root()
         write_table_atomic(self.manifest, write_root / "manifest.tsv")
         if not self._preserve_root_metadata:
@@ -225,6 +243,7 @@ class DatasetBuilder:
                 "stage": self.stage,
                 "pipeline_fingerprint": self.pipeline_fingerprint,
                 "pipeline": self.pipeline_spec,
+                "trial_columns": schema_entries(trial_schema),
             }
             if self._gaze_geometry is not None:
                 provenance["gaze_geometry"] = self._gaze_geometry
@@ -248,6 +267,16 @@ class DatasetBuilder:
             self._stage_root = None
             self._delete_relatives.clear()
         return pd.DataFrame(self.summary)
+
+    def _trial_schema(self) -> SubjectTypes:
+        """Combine written and reused subjects into one schema before publishing."""
+
+        types = dict(self._written_types)
+        for row in self.manifest.to_dict(orient="records"):
+            subject = str(row["subject_index"])
+            if subject not in types:
+                types[subject] = stored_subject_types(self.root / str(row["trials_path"]))
+        return merge_subject_types(types)
 
     def abort(self) -> None:
         """Discard unpublished staged files."""
@@ -419,6 +448,41 @@ def write_epochs_atomic(epochs: mne.BaseEpochs, path: Path) -> None:
     temporary = Path(handle.name)
     try:
         epochs.save(temporary, overwrite=True, verbose="ERROR")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_epochs_identity_atomic(epochs: mne.BaseEpochs, path: Path) -> None:
+    """Save epochs whose FIF metadata holds only the identity columns.
+
+    The trial table is stored once, in the subject's Parquet file; the FIF
+    identity lets readers check that both list the same epochs in order.
+    """
+
+    metadata = epochs.metadata
+    with mne.use_log_level("ERROR"):
+        epochs.metadata = pd.DataFrame(
+            {
+                "subject_index": metadata["subject_index"].astype(str).to_numpy(dtype=object),
+                "epoch_index": metadata["epoch_index"].to_numpy(dtype=np.int64),
+            }
+        )
+    try:
+        write_epochs_atomic(epochs, path)
+    finally:
+        with mne.use_log_level("ERROR"):
+            epochs.metadata = metadata
+
+
+def write_trials_atomic(trials: pd.DataFrame, path: Path) -> None:
+    """Write one Parquet trial table through a same-directory temporary file."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".parquet", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        write_trial_table(trials, temporary)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

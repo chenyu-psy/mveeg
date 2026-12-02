@@ -19,10 +19,9 @@ import numpy as np
 import pandas as pd
 from pandas.api import types as ptypes
 
-from .metadata import ARTIFACT_METADATA_COLUMNS, IDENTITY_COLUMNS, normalize_identity
+from .metadata import IDENTITY_COLUMNS, normalize_identity
 
 TRIAL_TYPES = ("text", "integer", "float", "boolean")
-RESERVED_COLUMNS = (*IDENTITY_COLUMNS, *ARTIFACT_METADATA_COLUMNS)
 
 # Column types per subject: name -> logical type, or None when the subject has
 # no values in that column.
@@ -80,17 +79,19 @@ def trial_columns(frame: pd.DataFrame) -> list[str]:
 
 
 def validate_trial_names(names: Sequence[str], *, context: str) -> None:
-    """Require string names that are unique ignoring case and not reserved.
+    """Require string names that are unique ignoring case and not identity names.
 
     Result files compare column names ignoring case, so ``SetSize`` and
-    ``setsize`` cannot both be trial columns.
+    ``setsize`` cannot both be trial columns. Artifact field names are allowed:
+    a dataset without an artifact sidecar may define ``final_status`` itself,
+    and a clash with a sidecar is rejected when the two are merged.
     """
 
     seen: dict[str, str] = {}
     for name in names:
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"{context} column names must be non-empty strings, got {name!r}.")
-        if name in RESERVED_COLUMNS:
+        if name in IDENTITY_COLUMNS:
             raise ValueError(f"{context} cannot define reserved column {name!r}.")
         key = name.casefold()
         if key in seen:

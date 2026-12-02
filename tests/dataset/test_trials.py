@@ -47,7 +47,6 @@ def test_logical_type_rejects_unsupported_values():
     [
         (["SetSize", "setsize"], "differ only in case"),
         (["epoch_index"], "reserved column"),
-        (["final_status"], "reserved column"),
         ([""], "non-empty strings"),
     ],
 )

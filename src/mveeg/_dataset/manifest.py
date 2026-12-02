@@ -9,15 +9,16 @@ from pathlib import Path, PurePosixPath
 import mne
 import pandas as pd
 
-from .metadata import merge_artifact_metadata, normalize_identity, validate_metadata_mirror
+from .metadata import IDENTITY_COLUMNS, merge_artifact_metadata, normalize_identity
+from .trials import SubjectTypes, read_trial_table, schema_from_entries
 
-DATASET_SCHEMA_VERSION = 2
+DATASET_SCHEMA_VERSION = 3
 MANIFEST_COLUMNS = [
     "subject_index",
     "task",
     "stage",
     "epochs_path",
-    "events_path",
+    "trials_path",
     "eeg_json_path",
     "artifacts_path",
     "input_fingerprint",
@@ -30,7 +31,7 @@ MANIFEST_COLUMNS = [
 ]
 PATH_COLUMNS = {
     "epochs": "epochs_path",
-    "events": "events_path",
+    "trials": "trials_path",
     "eeg_json": "eeg_json_path",
     "artifacts": "artifacts_path",
 }
@@ -63,7 +64,7 @@ def relative_paths(subject: str, task: str, stage: str) -> dict[str, str]:
     directory = Path(f"sub-{subject}") / "eeg"
     return {
         "epochs_path": (directory / f"{stem}_epo.fif").as_posix(),
-        "events_path": (directory / f"sub-{subject}_task-{task}_events.tsv").as_posix(),
+        "trials_path": (directory / f"sub-{subject}_task-{task}_trials.parquet").as_posix(),
         "eeg_json_path": (directory / f"sub-{subject}_task-{task}_eeg.json").as_posix(),
         "artifacts_path": (directory / f"sub-{subject}_task-{task}_desc-artifacts.tsv").as_posix(),
     }
@@ -114,12 +115,7 @@ def load_validated_manifest(root: str | Path) -> pd.DataFrame:
         raise ValueError(f"Dataset manifest is empty: {root / 'manifest.tsv'}.")
     provenance = read_json(root / "provenance.json")
     description = read_json(root / "dataset_description.json")
-    schema_version = provenance.get("schema_version")
-    if schema_version != DATASET_SCHEMA_VERSION:
-        raise ValueError(
-            f"Dataset schema {schema_version!r} is unsupported; regenerate with "
-            f"schema {DATASET_SCHEMA_VERSION}."
-        )
+    validate_schema_version(provenance)
     task = single_value(manifest, "task")
     stage = single_value(manifest, "stage")
     pipeline_fingerprint = single_value(manifest, "pipeline_fingerprint")
@@ -158,62 +154,105 @@ def subject_paths(
     return output
 
 
+def validate_schema_version(provenance: dict[str, object]) -> None:
+    """Reject datasets written in another storage format."""
+
+    schema_version = provenance.get("schema_version")
+    if schema_version == DATASET_SCHEMA_VERSION:
+        return
+    message = f"Dataset schema {schema_version!r} is unsupported by mveeg schema "
+    message += f"{DATASET_SCHEMA_VERSION}."
+    if schema_version == 2:
+        message += (
+            " Convert it once with "
+            "mveeg._dataset.migrate.migrate_schema2(root), which keeps artifact labels "
+            "and review decisions, or rebuild it."
+        )
+    else:
+        message += " Rebuild it."
+    raise ValueError(message)
+
+
+def read_trial_schema(root: str | Path) -> SubjectTypes:
+    """Return the dataset's trial-column schema from ``provenance.json``."""
+
+    provenance = read_json(Path(root) / "provenance.json")
+    validate_schema_version(provenance)
+    entries = provenance.get("trial_columns")
+    if not isinstance(entries, list):
+        raise ValueError(f"provenance.json in {root} has no trial_columns schema.")
+    return schema_from_entries(entries)
+
+
+def load_subject_trials(root: str | Path, subject_index: str | int) -> pd.DataFrame:
+    """Load one subject's typed trial table without artifact fields."""
+
+    subject = normalize_subject_index(subject_index)
+    paths = subject_paths(root, subject)
+    trials = read_trial_table(
+        required_file(paths["trials_path"], "trials"), read_trial_schema(root)
+    )
+    if set(trials["subject_index"]) != {subject}:
+        raise ValueError(f"Trial table contains subject_index values other than {subject!r}.")
+    return trials
+
+
+def attach_trials(epochs: mne.BaseEpochs, trials: pd.DataFrame, *, context: str) -> None:
+    """Check that the FIF identity matches the trial table, then attach the table."""
+
+    if epochs.metadata is None or not set(IDENTITY_COLUMNS).issubset(epochs.metadata.columns):
+        raise ValueError(f"{context}: epochs file has no identity metadata.")
+    identity = normalize_identity(
+        epochs.metadata.loc[:, list(IDENTITY_COLUMNS)], context=f"{context} epochs"
+    )
+    same = len(identity) == len(trials) and all(
+        identity[column].astype(str).tolist() == trials[column].astype(str).tolist()
+        for column in IDENTITY_COLUMNS
+    )
+    if not same:
+        raise ValueError(
+            f"{context}: the trial table and epochs file list different epochs or a "
+            "different order."
+        )
+    with mne.use_log_level("ERROR"):
+        epochs.metadata = trials
+
+
 def load_subject_epochs_and_metadata(
     root: str | Path,
     subject_index: str | int,
     *,
     preload: bool,
 ) -> tuple[mne.Epochs, pd.DataFrame]:
-    """Load one subject, validate the mirror, and merge artifact fields."""
+    """Load one subject's epochs and typed trial table, merging artifact fields."""
 
     subject = normalize_subject_index(subject_index)
     paths = subject_paths(root, subject)
     epochs_path = required_file(paths["epochs_path"], "epochs")
-    events_path = required_file(paths["events_path"], "events")
     epochs = mne.read_epochs(epochs_path, preload=preload, verbose="ERROR")
-    events = pd.read_csv(events_path, sep="\t", dtype={"subject_index": "string"})
-    events = normalize_identity(events, context="events.tsv")
-    if set(events["subject_index"]) != {subject}:
-        raise ValueError(f"events.tsv contains subject_index values other than {subject!r}.")
-    if len(events) != len(epochs):
-        raise ValueError(
-            f"events.tsv has {len(events)} rows but epochs has {len(epochs)} for {subject!r}."
-        )
-    if epochs.metadata is None:
-        raise ValueError(f"Epochs file has no identity metadata: {epochs_path}")
-    validate_metadata_mirror(epochs.metadata, events)
-    with mne.use_log_level("ERROR"):
-        epochs.metadata = events
-    artifacts_path = paths["artifacts_path"]
-    metadata = events
-    if artifacts_path is not None:
-        artifacts = pd.read_csv(
-            required_file(artifacts_path, "artifacts"),
-            sep="\t",
-            dtype={"subject_index": "string"},
-        )
-        metadata = merge_artifact_metadata(events, artifacts)
-    return epochs, metadata
+    trials = load_subject_trials(root, subject)
+    attach_trials(epochs, trials, context=f"Subject {subject}")
+    return epochs, merge_artifacts(trials, paths["artifacts_path"])
 
 
 def load_subject_metadata(root: str | Path, subject_index: str | int) -> pd.DataFrame:
-    """Load events metadata and optional artifact fields without signal data."""
+    """Load the typed trial table and optional artifact fields without signal data."""
 
     paths = subject_paths(root, subject_index)
-    events = pd.read_csv(
-        required_file(paths["events_path"], "events"),
-        sep="\t",
-        dtype={"subject_index": "string"},
-    )
-    events = normalize_identity(events, context="events.tsv")
-    if paths["artifacts_path"] is None:
-        return events
+    return merge_artifacts(load_subject_trials(root, subject_index), paths["artifacts_path"])
+
+
+def merge_artifacts(trials: pd.DataFrame, artifacts_path: Path | None) -> pd.DataFrame:
+    """Merge the artifact sidecar's summary fields when the subject has one."""
+
+    if artifacts_path is None:
+        return trials
     artifacts = pd.read_csv(
-        required_file(paths["artifacts_path"], "artifacts"),
+        required_file(artifacts_path, "artifacts"),
         sep="\t",
         dtype={"subject_index": "string"},
     )
-    return merge_artifact_metadata(events, artifacts)
+    return merge_artifact_metadata(trials, artifacts)
 
 
 def read_json(path: str | Path, *, missing_ok: bool = False) -> dict[str, object]:

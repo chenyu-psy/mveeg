@@ -10,15 +10,16 @@ import numpy as np
 import pandas as pd
 
 from ..._dataset.manifest import (
-    DATASET_SCHEMA_VERSION,
     PATH_COLUMNS,
+    attach_trials,
+    load_subject_trials,
     normalize_subject_index,
     read_json,
     read_manifest,
     relative_paths,
     single_value,
+    validate_schema_version,
 )
-from ..._dataset.metadata import validate_metadata_mirror
 from ..._dataset.selection import SELECTION_COLUMNS, validate_subject_selection
 from ..._dataset.store import recover_transaction, write_json_atomic, write_table_atomic
 from ..gaze import normalize_gaze_geometry
@@ -36,12 +37,7 @@ class DatasetPipeline:
             raise ValueError(f"Dataset manifest is empty: {self.root / 'manifest.tsv'}.")
         provenance = read_json(self.root / "provenance.json")
         description = read_json(self.root / "dataset_description.json")
-        schema_version = provenance.get("schema_version")
-        if schema_version != DATASET_SCHEMA_VERSION:
-            raise ValueError(
-                f"Dataset schema {schema_version!r} is unsupported; regenerate with "
-                f"mveeg schema {DATASET_SCHEMA_VERSION}."
-            )
+        validate_schema_version(provenance)
         manifest_fingerprint = single_value(self._manifest, "pipeline_fingerprint")
         if provenance.get("pipeline_fingerprint") != manifest_fingerprint:
             raise ValueError("Manifest and provenance contain different pipeline fingerprints.")
@@ -99,7 +95,7 @@ class DatasetPipeline:
         return {kind: self.path_for_subject(subject_index, kind) for kind in PATH_COLUMNS}
 
     def load_epochs(self, subject_index: str | int, *, preload: bool = True) -> mne.Epochs:
-        """Load one subject and validate its metadata mirror."""
+        """Load one subject with its typed trial table as ``epochs.metadata``."""
 
         subject = normalize_subject_index(subject_index)
         path = self.path_for_subject(subject, "epochs")
@@ -118,11 +114,7 @@ class DatasetPipeline:
             np.arange(len(epochs), dtype=int),
         ):
             raise ValueError("Saved epoch_index must be unique, zero-based, and sequential.")
-        events_path = self.path_for_subject(subject, "events")
-        events = pd.read_csv(events_path, sep="\t", dtype={"subject_index": "string"})
-        validate_metadata_mirror(epochs.metadata, events)
-        with mne.use_log_level("ERROR"):
-            epochs.metadata = events
+        attach_trials(epochs, load_subject_trials(self.root, subject), context=f"Subject {subject}")
         return epochs
 
     def configure_gaze(

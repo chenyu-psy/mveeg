@@ -7,8 +7,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mveeg._dataset.manifest import load_subject_epochs_and_metadata
+from mveeg import prep
+from mveeg._dataset.manifest import load_subject_epochs_and_metadata, read_trial_schema
 from mveeg._dataset.metadata import assign_metadata_variables
+from mveeg._dataset.trials import read_trial_table, write_trial_table
 from mveeg._provenance import fingerprint, jsonable
 
 
@@ -99,41 +101,33 @@ def test_dataset_loader_rejects_artifact_key_mismatch(tmp_path):
         load_subject_epochs_and_metadata(root, "001", preload=False)
 
 
-def test_dataset_loader_rejects_nonidentity_metadata_mirror_mismatch(tmp_path):
+def test_dataset_loader_rejects_epochs_that_disagree_with_the_trial_table(tmp_path):
     root = _write_dataset(tmp_path)
-    events_path = next(root.glob("sub-001/eeg/*events.tsv"))
-    events = pd.read_csv(events_path, sep="\t", dtype={"subject_index": "string"})
-    events.loc[1, "raw_condition"] = "changed"
-    events.to_csv(events_path, sep="\t", index=False)
+    trials_path = next(root.glob("sub-001/eeg/*trials.parquet"))
+    trials = read_trial_table(trials_path, read_trial_schema(root))
+    write_trial_table(trials.iloc[[1, 0, 2, 3]], trials_path)
 
-    with pytest.raises(ValueError, match="same values in the same trial order"):
+    with pytest.raises(ValueError, match="list different epochs or a different order"):
         load_subject_epochs_and_metadata(root, "001", preload=False)
 
 
-def test_dataset_loader_accepts_mne_float_rounding_and_uses_events_metadata(tmp_path):
+def test_dataset_loader_keeps_exact_floats_and_digit_text(tmp_path):
     root = _write_dataset(tmp_path)
 
     epochs, metadata = load_subject_epochs_and_metadata(root, "001", preload=False)
 
-    assert (
-        epochs.metadata["continuous_value"]
-        .reset_index(drop=True)
-        .equals(metadata["continuous_value"])
-    )
+    assert metadata["continuous_value"].tolist() == CONTINUOUS_VALUES
+    assert metadata["source_code"].tolist() == ["1801", "007", "1801", "007"]
+    assert epochs.metadata["source_code"].tolist() == ["1801", "007", "1801", "007"]
 
 
-def test_dataset_loader_rejects_float_mismatch_beyond_experiment_precision(tmp_path):
+def test_saved_epochs_hold_only_identity_metadata(tmp_path):
     root = _write_dataset(tmp_path)
-    events_path = next(root.glob("sub-001/eeg/*events.tsv"))
-    events = pd.read_csv(events_path, sep="\t", dtype={"subject_index": "string"})
-    events.loc[1, "continuous_value"] += 0.0006
-    events.to_csv(events_path, sep="\t", index=False)
+    epochs_path = next(root.glob("sub-001/eeg/*_epo.fif"))
 
-    with pytest.raises(
-        ValueError,
-        match=r"epoch_index=1.*column 'continuous_value'.*FIF=.*events.tsv=",
-    ):
-        load_subject_epochs_and_metadata(root, "001", preload=False)
+    saved = mne.read_epochs(epochs_path, preload=False, verbose=False)
+
+    assert list(saved.metadata.columns) == ["subject_index", "epoch_index"]
 
 
 def test_dataset_loader_does_not_discover_unlisted_artifact_sidecar(tmp_path):
@@ -148,45 +142,39 @@ def test_dataset_loader_does_not_discover_unlisted_artifact_sidecar(tmp_path):
     assert "final_status" not in metadata.columns
 
 
+CONTINUOUS_VALUES = [
+    0.8275291992661313,
+    0.593530612259512,
+    0.5481671573183453,
+    0.8483204297152385,
+]
+
+
 def _write_dataset(tmp_path: Path) -> Path:
     root = tmp_path / "dataset"
-    eeg_dir = root / "sub-001" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    stem = "sub-001_task-task_desc-preprocessed"
-    task_stem = "sub-001_task-task"
-    epochs_path = eeg_dir / f"{stem}_epo.fif"
-    events_path = eeg_dir / f"{task_stem}_events.tsv"
-    eeg_json_path = eeg_dir / f"{task_stem}_eeg.json"
-    artifacts_path = eeg_dir / f"{task_stem}_desc-artifacts.tsv"
-
     info = mne.create_info(["Fz", "Cz"], sfreq=100, ch_types="eeg")
     events = np.column_stack([np.arange(4) * 10, np.zeros(4, dtype=int), np.ones(4, dtype=int)])
-    metadata = pd.DataFrame(
-        {
-            "subject_index": ["001"] * 4,
-            "epoch_index": [0, 1, 2, 3],
-            "raw_condition": ["A", "B", "A", "B"],
-            "continuous_value": [
-                0.8275291992661313,
-                0.593530612259512,
-                0.5481671573183453,
-                0.8483204297152385,
-            ],
-        }
-    )
     epochs = mne.EpochsArray(
         np.arange(40, dtype=float).reshape(4, 2, 5),
         info,
         events=events,
         event_id={"trial": 1},
         tmin=0,
-        metadata=metadata,
         verbose=False,
     )
-    epochs.save(epochs_path, overwrite=True, verbose=False)
+    external = prep.init_external(subject_index="001", data=epochs)
+    external.merge_metadata(
+        pd.DataFrame(
+            {
+                "raw_condition": ["A", "B", "A", "B"],
+                "continuous_value": CONTINUOUS_VALUES,
+                "source_code": ["1801", "007", "1801", "007"],
+            }
+        )
+    )
+    external.build_epochs(root, task="task")
 
-    metadata.to_csv(events_path, sep="\t", index=False)
-    eeg_json_path.write_text("{}", encoding="utf-8")
+    artifacts_path = root / "sub-001" / "eeg" / "sub-001_task-task_desc-artifacts.tsv"
     pd.DataFrame(
         {
             "subject_index": ["001"] * 4,
@@ -198,22 +186,8 @@ def _write_dataset(tmp_path: Path) -> Path:
             "channel_Fz": [pd.NA, "large_p2p", pd.NA, "high_frequency_noise"],
         }
     ).to_csv(artifacts_path, sep="\t", index=False)
-    pd.DataFrame(
-        {
-            "subject_index": ["001"],
-            "task": ["task"],
-            "stage": ["preprocessed"],
-            "n_epochs": [4],
-            "n_channels": [2],
-            "sampling_rate": [100.0],
-            "tmin": [0.0],
-            "tmax": [0.04],
-            "epochs_path": [epochs_path.relative_to(root).as_posix()],
-            "events_path": [events_path.relative_to(root).as_posix()],
-            "eeg_json_path": [eeg_json_path.relative_to(root).as_posix()],
-            "artifacts_path": [artifacts_path.relative_to(root).as_posix()],
-            "input_fingerprint": ["input"],
-            "pipeline_fingerprint": ["pipeline"],
-        }
-    ).to_csv(root / "manifest.tsv", sep="\t", index=False)
+    manifest_path = root / "manifest.tsv"
+    manifest = pd.read_csv(manifest_path, sep="\t", dtype=str, keep_default_na=False)
+    manifest["artifacts_path"] = artifacts_path.relative_to(root).as_posix()
+    manifest.to_csv(manifest_path, sep="\t", index=False)
     return root
