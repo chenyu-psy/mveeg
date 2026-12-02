@@ -751,6 +751,35 @@ def test_raw_behavior_integer_with_missing_value_stays_integer(tmp_path) -> None
     assert acc.isna().tolist() == [False, True, False]
 
 
+def test_raw_behavior_columns_keep_listed_columns_in_order(tmp_path) -> None:
+    """columns= selects behavior columns; a listed column must exist for every subject."""
+    input_dir = tmp_path / "raw"
+    _write_raw_subject(input_dir, "4001", n_events=2)
+    (input_dir / "sub4001" / "sub4001_beh.csv").write_text("trial,acc,note\n1,1,a\n2,0,b\n")
+
+    def build(columns, output):
+        pipeline = init_pipeline(input_dir)
+        pipeline.load_eeg("*_raw.fif")
+        pipeline.load_behavior("*_beh.csv", columns=columns)
+        pipeline.make_epochs(event_id={"stim": 1}, time_window=(-0.1, 0.2))
+        pipeline.align_behavior()
+        return pipeline.build_epochs(tmp_path / output, task="task", progress=False)
+
+    metadata = build(["acc", "trial"], "selected").load_epochs("4001").metadata
+    assert "note" not in metadata.columns
+    assert metadata.columns.tolist().index("acc") < metadata.columns.tolist().index("trial")
+    with pytest.raises(ValueError, match="'age' listed in load_behavior.*sub4001"):
+        build(["trial", "age"], "missing")
+    with pytest.raises(ValueError, match="must not repeat"):
+        init_pipeline(input_dir).load_behavior("*_beh.csv", columns=["acc", "acc"])
+
+
+def test_raw_behavior_without_columns_keeps_the_pipeline_fingerprint(tmp_path) -> None:
+    """Existing pipelines without columns= keep their saved fingerprint."""
+    pipeline = init_pipeline(tmp_path).load_behavior("*_beh.csv")
+    assert "columns" not in pipeline._pipeline_spec()["load_behavior"]
+
+
 def test_raw_build_progress_tracks_selected_and_reused(tmp_path, monkeypatch) -> None:
     """The one dataset bar covers every selected subject, including reuse."""
     input_dir = tmp_path / "raw"

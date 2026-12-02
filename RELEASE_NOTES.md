@@ -46,6 +46,9 @@
 
 ## New
 
+- `load_behavior(..., columns=[...])` keeps only the listed behavior columns,
+  in that order (default: all columns). A listed column missing from a
+  subject's files stops the build.
 - Add explicit `setup_model(method="orthogonal", weights=...)` for denoised
   condition-space decomposition with theoretical-orthogonal residual patterns.
   The orthogonal method defaults to an
