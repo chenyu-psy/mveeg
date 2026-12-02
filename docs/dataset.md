@@ -18,20 +18,71 @@ within each saved subject. These names are reserved. Experiment columns named
 redundant `subject` alias may be omitted from model trials only when it exactly
 duplicates `subject_index`.
 
-The same identity appears in FIF metadata, events TSV files, artifact sidecars,
-the manifest, and DuckDB outputs. Dataset loading validates the FIF/events
-mirror and joins artifact state by identity rather than row position.
+The same identity appears in the FIF metadata, trial tables, artifact
+sidecars, the manifest, and DuckDB outputs. Dataset loading checks that the
+FIF identity and the trial table list the same epochs in the same order, and
+joins artifact state by identity rather than row position.
 
 ## Files and schema
 
-Dataset schema 2 contains:
+Dataset schema 3 contains:
 
 - `manifest.tsv`, one row per subject;
-- `provenance.json`, dataset schema, pipeline, task, stage, and optional gaze geometry;
+- `provenance.json`, dataset schema, pipeline, task, stage, trial-column
+  schema, and optional gaze geometry;
 - `dataset_description.json`, task and stage summary;
-- one epochs FIF, events TSV, and EEG JSON per subject;
+- per subject, in `sub-<id>/`: an epochs FIF, a trial table
+  (`sub-<id>_task-<task>_trials.parquet`), and an EEG JSON;
 - an optional quality/artifact TSV per subject;
 - optional `subject_selection.tsv`, the complete dataset-level exclusion list.
+
+The folders are not BIDS: there is no `eeg/` level, and every path is read
+from the manifest.
+
+## Trial table
+
+Each subject's trial table is stored once, as Parquet, with one row per epoch:
+`subject_index`, `epoch_index`, then the experiment's trial columns. The FIF
+file keeps only the two identity columns. `DatasetPipeline.load_epochs()`
+attaches the trial table as `epochs.metadata`.
+
+Every trial column has one of four nullable types, recorded in
+`provenance.json` as `trial_columns`:
+
+| Type | Loaded as | Example |
+|---|---|---|
+| `text` | pandas `string` | `"1801"`, `"007"`, `"s"` |
+| `integer` | pandas `Int64` | set size, accuracy with a missing response |
+| `float` | NumPy `float64` | reaction time |
+| `boolean` | pandas `boolean` | `gaze_available` |
+
+The type comes from the column's pandas dtype, never from its text, so a digit
+string stays text and keeps leading zeros. Lists, dicts, dates, and mixed
+values are rejected; convert them first, for example to text.
+
+All subjects in a dataset must satisfy the same schema, checked when the
+dataset is built:
+
+- the same trial columns in the same order;
+- the same type in every subject that has values in a column. A column with
+  no values in a subject is untyped there and matches any type;
+- names that are unique ignoring case (`SetSize` and `setsize` cannot both
+  exist) and are not `subject_index` or `epoch_index`.
+
+mveeg does not add, drop, rename, or cast trial columns to make subjects
+agree. A disagreement stops the build and names both sides, for example
+`Trial column 'resp' has inconsistent types: integer in 4002, text in 4001.`
+Fix it where the table is made: in the converter for external data, or with
+`transform_metadata()`. pandas stores an integer column with missing values as
+float; read such files with `pd.read_csv(..., dtype_backend="numpy_nullable")`
+(raw preprocessing already does) or cast with `.astype("Int64")`. Changing a
+column's type after subjects are built requires rebuilding every subject.
+
+Datasets written by mveeg 0.4 (schema 2) are rejected. Convert each root once
+with the private helper `mveeg._dataset.migrate.migrate_schema2(root)`,
+prepared roots before the preprocessed roots built from them; it keeps
+artifact sidecars, review decisions, AutoReject state, and subject selections,
+and recomputes nothing.
 
 The manifest records `subject_index`, task, stage, epoch/channel/time geometry,
 relative paths, the subject input fingerprint, and the dataset pipeline
@@ -101,7 +152,7 @@ normalized indices are rejected by model readers. Indices absent from the
 manifest (for example a subject later removed from the dataset) are ignored
 with a warning.
 
-Selection is independent of dataset schema 2's manifest and signal files.
+Selection is independent of the dataset's manifest and signal files.
 `subject_indices` continues to enumerate every manifest subject, and excluded
 data remain loadable. The list belongs only to this root and is preserved
 when its existing dataset files are rebuilt; it is not inherited by a new

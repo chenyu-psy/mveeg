@@ -43,8 +43,12 @@ external.merge_metadata(
 ```
 
 Incoming metadata cannot define `subject_index` or `epoch_index` and cannot
-silently overwrite existing columns. `transform_metadata(**variables)` uses
-the same ordered scalar-or-trial-aligned contract as Raw, Decoding, and
+silently overwrite existing columns. Every subject must end up with the same
+trial columns and types (see [trial table](dataset.md#trial-table)); when
+source files differ between subjects, align the columns in the converter, for
+example with `behavior.reindex(columns=ALL_COLUMNS)`.
+`transform_metadata(**variables)` uses the same ordered scalar-or-trial-aligned
+contract as Raw, Decoding, and
 Encoding. Identity is generated and validated by mveeg; after selection the
 saved `epoch_index` is sequential within the subject.
 
