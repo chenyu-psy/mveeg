@@ -732,6 +732,25 @@ def test_raw_behavior_stacks_block_files_in_sorted_order(tmp_path) -> None:
         pipeline.build_epochs(tmp_path / "prepared2", task="task")
 
 
+def test_raw_behavior_integer_with_missing_value_stays_integer(tmp_path) -> None:
+    """A missing response does not make one subject's integer column float."""
+    input_dir = tmp_path / "raw"
+    for subject, rows in (("4001", "1,1\n2,0\n3,1\n"), ("4002", "1,1\n2,\n3,0\n")):
+        _write_raw_subject(input_dir, subject, n_events=3)
+        (input_dir / f"sub{subject}" / f"sub{subject}_beh.csv").write_text("trial,acc\n" + rows)
+
+    pipeline = init_pipeline(input_dir)
+    pipeline.load_eeg("*_raw.fif")
+    pipeline.load_behavior("*_beh.csv")
+    pipeline.make_epochs(event_id={"stim": 1}, time_window=(-0.1, 0.2))
+    pipeline.align_behavior()
+    dataset = pipeline.build_epochs(tmp_path / "prepared", task="task", progress=False)
+
+    acc = dataset.load_epochs("4002").metadata["acc"]
+    assert str(acc.dtype) == "Int64"
+    assert acc.isna().tolist() == [False, True, False]
+
+
 def test_raw_build_progress_tracks_selected_and_reused(tmp_path, monkeypatch) -> None:
     """The one dataset bar covers every selected subject, including reuse."""
     input_dir = tmp_path / "raw"

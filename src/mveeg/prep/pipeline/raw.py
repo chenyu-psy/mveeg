@@ -461,7 +461,9 @@ class RawPipeline:
             sep = self._behavior_loader["sep"]
             if sep is None:
                 sep = "\t" if path.suffix.lower() == ".tsv" else ","
-            tables.append(pd.read_csv(path, sep=sep))
+            # Nullable dtypes keep an integer column with missing values integer,
+            # so subjects agree on its trial-table type.
+            tables.append(pd.read_csv(path, sep=sep, dtype_backend="numpy_nullable"))
         columns = list(tables[0].columns)
         for path, table in zip(paths[1:], tables[1:], strict=True):
             if list(table.columns) != columns:
