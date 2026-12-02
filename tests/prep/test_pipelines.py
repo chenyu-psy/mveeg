@@ -388,6 +388,8 @@ def test_external_pipeline_writes_standard_dataset(tmp_path) -> None:
     assert list(dataset.manifest.columns) == MANIFEST_COLUMNS
     assert dataset.subject_indices == ("4001",)
     assert dataset.path_for_subject("sub4001").name == "sub-4001_task-exp4_desc-prepared_epo.fif"
+    # One folder per subject, without a BIDS-style eeg/ level.
+    assert dataset.path_for_subject("4001").parent == output.resolve() / "sub-4001"
     assert (
         dataset.path_for_subject("4001", "artifacts").name
         == "sub-4001_task-exp4_desc-artifacts.tsv"

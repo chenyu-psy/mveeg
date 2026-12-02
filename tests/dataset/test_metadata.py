@@ -93,7 +93,7 @@ def test_provenance_accepts_missing_values_and_integer_keys():
 
 def test_dataset_loader_rejects_artifact_key_mismatch(tmp_path):
     root = _write_dataset(tmp_path)
-    artifacts_path = next(root.glob("sub-001/eeg/*artifacts.tsv"))
+    artifacts_path = next(root.glob("sub-001/*artifacts.tsv"))
     artifacts = pd.read_csv(artifacts_path, sep="\t", dtype={"subject_index": "string"})
     artifacts.iloc[:-1].to_csv(artifacts_path, sep="\t", index=False)
 
@@ -103,7 +103,7 @@ def test_dataset_loader_rejects_artifact_key_mismatch(tmp_path):
 
 def test_dataset_loader_rejects_epochs_that_disagree_with_the_trial_table(tmp_path):
     root = _write_dataset(tmp_path)
-    trials_path = next(root.glob("sub-001/eeg/*trials.parquet"))
+    trials_path = next(root.glob("sub-001/*trials.parquet"))
     trials = read_trial_table(trials_path, read_trial_schema(root))
     write_trial_table(trials.iloc[[1, 0, 2, 3]], trials_path)
 
@@ -123,7 +123,7 @@ def test_dataset_loader_keeps_exact_floats_and_digit_text(tmp_path):
 
 def test_saved_epochs_hold_only_identity_metadata(tmp_path):
     root = _write_dataset(tmp_path)
-    epochs_path = next(root.glob("sub-001/eeg/*_epo.fif"))
+    epochs_path = next(root.glob("sub-001/*_epo.fif"))
 
     saved = mne.read_epochs(epochs_path, preload=False, verbose=False)
 
@@ -174,7 +174,7 @@ def _write_dataset(tmp_path: Path) -> Path:
     )
     external.build_epochs(root, task="task")
 
-    artifacts_path = root / "sub-001" / "eeg" / "sub-001_task-task_desc-artifacts.tsv"
+    artifacts_path = root / "sub-001" / "sub-001_task-task_desc-artifacts.tsv"
     pd.DataFrame(
         {
             "subject_index": ["001"] * 4,

@@ -330,7 +330,6 @@ def quality_state_path(
     return (
         Path(root).expanduser().resolve()
         / f"sub-{subject}"
-        / "eeg"
         / f"sub-{subject}_task-{task}_desc-autoreject.npz"
     )
 

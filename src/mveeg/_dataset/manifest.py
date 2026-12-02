@@ -61,7 +61,7 @@ def relative_paths(subject: str, task: str, stage: str) -> dict[str, str]:
     """Build standard root-relative POSIX paths for one subject."""
 
     stem = f"sub-{subject}_task-{task}_desc-{stage}"
-    directory = Path(f"sub-{subject}") / "eeg"
+    directory = Path(f"sub-{subject}")
     return {
         "epochs_path": (directory / f"{stem}_epo.fif").as_posix(),
         "trials_path": (directory / f"sub-{subject}_task-{task}_trials.parquet").as_posix(),
