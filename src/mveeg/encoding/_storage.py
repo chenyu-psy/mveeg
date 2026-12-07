@@ -39,6 +39,8 @@ SUBJECT_TABLES = (
     "referenced_pattern_expression",
     "expression_references",
     "expression_reference_trials",
+    "generalization",
+    "referenced_generalization",
 )
 ANALYSIS_COLUMNS = (
     "schema_version",
@@ -80,6 +82,26 @@ RESULT_COLUMNS = {
         "weight",
         "raw_expression",
         "auxiliary",
+    ),
+    "generalization": (
+        "subject_index",
+        "condition",
+        "component",
+        "train_time",
+        "test_time",
+        "expression",
+        "n_trials",
+    ),
+    "referenced_generalization": (
+        "subject_index",
+        "condition",
+        "component",
+        "train_time",
+        "test_time",
+        "raw_expression",
+        "reference_expression",
+        "expression",
+        "n_trials",
     ),
     "coefficients": ("subject_index", "time", "channel", "predictor", "beta"),
     "pattern_expression": (

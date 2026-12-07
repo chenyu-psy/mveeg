@@ -11,9 +11,11 @@ from joblib import Parallel, delayed
 from sklearn.model_selection import StratifiedKFold
 from tqdm.auto import tqdm
 
+from ._generalization import fold_generalization, generalization_tables
 from ._metrics import (
     compute_pattern_expression,
     estimate_channel_covariance,
+    expression_filters,
     fit_orthogonal,
     fit_ridge,
 )
@@ -45,8 +47,13 @@ def encode_subject(
     progress: bool = True,
     method: str = "ridge",
     weights: dict[str, float] | None = None,
+    generalization: bool = False,
 ) -> SubjectEncoding:
-    """Fit one subject and return public result rows."""
+    """Fit one subject and return public result rows.
+
+    With ``generalization=True``, each fold model is also applied to its
+    held-out trials at every other time bin.
+    """
 
     data = np.asarray(data, dtype=float)
     training_labels = np.asarray(training_labels, dtype=object)
@@ -125,6 +132,7 @@ def encode_subject(
             trial_ids=trial_ids,
             times=times,
             references=references,
+            generalization=generalization,
         )
         for fold, train_rows, test_rows in fold_specs
     )
@@ -178,6 +186,16 @@ def encode_subject(
             "expression_reference_trials",
         ):
             tables[name] = pd.concat([result[name] for result in fold_results], ignore_index=True)
+    if generalization:
+        tables.update(
+            generalization_tables(
+                [result["generalization"] for result in fold_results],
+                subject=subject,
+                components=list(design.components),
+                references=references,
+                times=times,
+            )
+        )
     return SubjectEncoding(tables=tables, predictors=design.predictors)
 
 
@@ -207,6 +225,7 @@ def _fit_fold(
     trial_ids: np.ndarray,
     times: np.ndarray,
     references: tuple = (),
+    generalization: bool = False,
 ) -> dict[str, object]:
     train_design = design.matrix[train_rows]
     beta = _fit_design(data[train_rows], design, train_rows)
@@ -232,11 +251,11 @@ def _fit_fold(
             }
         )
 
-    expression, warnings = compute_pattern_expression(
-        data[test_rows] - train_mean,
+    filters, warnings = expression_filters(
         beta[np.asarray(design.component_indices)],
         precision,
     )
+    expression = compute_pattern_expression(data[test_rows] - train_mean, filters)
     diagnostics = _design_diagnostics(
         subject=subject,
         fold=fold,
@@ -281,8 +300,7 @@ def _fit_fold(
             train_rows=train_rows,
             test_rows=test_rows,
             raw_expression=expression,
-            beta_patterns=beta[np.asarray(design.component_indices)],
-            precision=precision,
+            filters=filters,
             trial_ids=trial_ids,
             times=times,
         )
@@ -309,6 +327,17 @@ def _fit_fold(
             referenced_pattern_expression=referenced,
             expression_references=reference_rows,
             expression_reference_trials=reference_trials,
+        )
+    if generalization:
+        result["generalization"] = fold_generalization(
+            fold=fold,
+            data=data,
+            train_rows=train_rows,
+            test_rows=test_rows,
+            train_mean=train_mean,
+            filters=filters,
+            expression_labels=expression_labels,
+            references=references,
         )
     return result
 

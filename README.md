@@ -15,7 +15,8 @@ parts your study needs.
   Epochs.
 - Identify unusable trials with study-defined checks, AutoReject, and manual
   review.
-- Run multivariate decoding, temporal generalization, or linear encoding.
+- Run multivariate decoding or linear encoding, each with temporal
+  generalization.
 - Keep trial IDs, metadata, and processing settings together from preparation
   to results.
 

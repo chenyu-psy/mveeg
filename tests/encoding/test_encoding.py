@@ -17,6 +17,7 @@ from mveeg.encoding._analysis import encode_subject
 from mveeg.encoding._metrics import (
     compute_pattern_expression,
     estimate_channel_covariance,
+    expression_filters,
     fit_ridge,
 )
 from mveeg.encoding._prepare import build_design, parse_formula, validate_groups
@@ -172,16 +173,10 @@ def test_correlation_shrinkage_is_equivariant_to_channel_scaling():
 
     data = rng.normal(size=(5, 3, 1))
     beta = rng.normal(size=(2, 3, 1))
-    expression_a, _ = compute_pattern_expression(
-        data,
-        beta,
-        first.precision[None, :, :],
-    )
-    expression_b, _ = compute_pattern_expression(
-        data * scales[None, :, None],
-        beta * scales[None, :, None],
-        second.precision[None, :, :],
-    )
+    filters_a, _ = expression_filters(beta, first.precision[None, :, :])
+    filters_b, _ = expression_filters(beta * scales[None, :, None], second.precision[None, :, :])
+    expression_a = compute_pattern_expression(data, filters_a)
+    expression_b = compute_pattern_expression(data * scales[None, :, None], filters_b)
     np.testing.assert_allclose(expression_a, expression_b, rtol=1e-10, atol=1e-12)
 
 
