@@ -63,6 +63,12 @@
   (`referenced_pattern_expression`, `expression_references`,
   `expression_reference_trials`) and two views hold the referenced scores,
   offsets, and the trials behind each offset.
+- `encode(..., generalization=True)` applies each fold model fitted at one
+  time bin to its held-out trials at every other time bin. Trial-weighted
+  condition means go to the new `generalization` table and, for referenced
+  components, `referenced_generalization`; the diagonal reproduces same-time
+  expression. The analysis configuration always records the setting, so
+  encoding files written before this change need `recompute="all"`.
 
 # mveeg 0.4.0
 

@@ -48,6 +48,23 @@ def zero_code_references(
     return tuple(plans)
 
 
+def held_out_reference_rows(
+    plan: ExpressionReference, train_rows: np.ndarray, fold: int
+) -> np.ndarray:
+    """Return the code-0 rows that did not train this fold's model."""
+
+    members = plan.rows[~np.isin(plan.rows, train_rows)]
+    if not len(members):
+        raise ValueError(
+            f"Component {plan.component!r}, code {plan.value}, fold {fold}: "
+            "no matching reference trials are held out from this model. "
+            "Use a reference represented in every chosen fold, fewer folds, or "
+            "an explicit CV seed with valid label coverage; no cross-fold borrowing "
+            "or training-trial reuse is performed."
+        )
+    return members
+
+
 def compute_expression_references(
     *,
     subject,
@@ -58,8 +75,7 @@ def compute_expression_references(
     train_rows,
     test_rows,
     raw_expression,
-    beta_patterns,
-    precision,
+    filters,
     trial_ids,
     times,
 ):
@@ -73,25 +89,16 @@ def compute_expression_references(
     offsets = np.empty((len(plans), len(times)))
     reference_rows, member_rows = [], []
     for reference_index, plan in enumerate(plans):
-        members = plan.rows[~np.isin(plan.rows, train_rows)]
-        if not len(members):
-            raise ValueError(
-                f"Component {plan.component!r}, code {plan.value}, fold {fold}: "
-                "no matching reference trials are held out from this model. "
-                "Use a reference represented in every chosen fold, fewer folds, or "
-                "an explicit CV seed with valid label coverage; no cross-fold borrowing "
-                "or training-trial reuse is performed."
-            )
+        members = held_out_reference_rows(plan, train_rows, fold)
         weights = np.full(len(members), 1 / len(members))
         positions = lookup[members]
         ordinary = positions >= 0
         values = np.empty((len(members), len(times)))
         values[ordinary] = raw_expression[positions[ordinary], plan.component_index, :]
         if np.any(~ordinary):
-            extra, _ = compute_pattern_expression(
+            extra = compute_pattern_expression(
                 data[members[~ordinary]] - train_mean,
-                beta_patterns[[plan.component_index]],
-                precision,
+                filters[[plan.component_index]],
             )
             values[~ordinary] = extra[:, 0, :]
         if not np.isfinite(values).all():

@@ -29,6 +29,7 @@ pipeline.encode(
     target="condition",
     conditions=TRAINING_CONDITIONS,
     expression=EXPRESSION_CONDITIONS,
+    generalization=False,  # True adds training-time x test-time grids
     file="results/condition_variables.duckdb",
     recompute="never",
     n_jobs=5,
@@ -384,6 +385,55 @@ These bounded results show useful origin calibration without the previous
 independent-half fitting variance cost. They do not establish universal
 variance improvement or neural-source identification.
 
+## Temporal generalization
+
+`encode(..., generalization=True)` asks whether a component pattern fitted at
+one time is expressed at another time. The default is `False`. Each fold model
+fitted at training time `s` keeps its training mean and expression filter from
+`s`, and scores the same held-out trials at every test time `t`:
+
+```text
+score(s -> t) = (y(t) - m(s))' inv(Sigma_s) beta_s / sqrt(beta_s' inv(Sigma_s) beta_s)
+```
+
+Trials and folds follow the same-time rule: a training-condition trial is
+scored only by the model that did not train on it, and each expression-only
+trial by the one fold it is assigned to. At `t = s` the score is the same-time
+`pattern_expression` value, so the diagonal of each grid reproduces
+`condition_pattern_expression`. Centering with the training-time mean `m(s)`
+shifts every trial scored by one fold model by the same amount in a cell, so
+condition differences and referenced scores do not depend on it.
+
+There is no separate trial mapping. Encoding has no correct class to check,
+so the grid uses the existing `expression` groups. Every trial selected for
+expression enters the grid of its group. Comparing a training window with a
+test window is done downstream by averaging the cells of those windows; the
+grid itself uses the `prepare_epochs()` time bins.
+
+Referenced components (see above) also get a referenced grid. In every cell,
+the offset is the mean score of the held-out code-0 trials of that fold model
+under the same training and test times, including never-trained auxiliary
+code-0 trials. A filter that is undefined at a training time, recorded in
+`design_diagnostics`, leaves that grid row missing.
+
+Grid size grows with the square of the number of time bins: 50 bins give 2,500
+cells per condition and component, 250 bins give 62,500. Results are stored as
+trial-weighted condition means per subject, not per trial or fold:
+
+- `generalization(subject_index, condition, component, train_time, test_time,
+  expression, n_trials)`
+- `referenced_generalization(subject_index, condition, component, train_time,
+  test_time, raw_expression, reference_expression, expression, n_trials)`:
+  referenced components only; `expression = raw_expression -
+  reference_expression`, and `reference_expression` is the trial-weighted
+  mixture of fold offsets.
+
+`condition` is the `expression` group label and times are bin centers in
+milliseconds. As for referenced same-time expression, no trial-based SE is
+reported; use participants as the inferential unit. Turning generalization on
+or off changes the analysis configuration and requires `recompute="all"` for
+an existing result file.
+
 ## DuckDB tables
 
 Supporting tables:
@@ -401,6 +451,8 @@ Primary results:
 - `pattern_expression(subject_index, epoch_index, time, component, expression_group, expression, fold)`
 - `design_diagnostics(subject_index, fold, diagnostic, predictor, value, threshold, status, message)`
 - `covariance_diagnostics(subject_index, fold, time, n_train_trials, n_channels, rank, condition_number, log_determinant, shrinkage, status)`
+- `generalization` and `referenced_generalization`, only with
+  `generalization=True` (see [Temporal generalization](#temporal-generalization))
 
 `predictors.role` is `intercept`, `component`, or `condition`. Coefficients
 include all three roles; pattern expression includes components only.

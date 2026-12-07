@@ -54,6 +54,9 @@ condition design contains code 0. These additive tables keep raw scores and use
 distinct public trial counts; auxiliary reference projections are not
 independent trials. See the
 [reference contract](encoding.md#zero-code-expression-references).
+With `generalization=True`, Encoding also saves training-time by test-time
+condition means; see
+[temporal generalization](encoding.md#temporal-generalization).
 
 ## Channel coordinates
 

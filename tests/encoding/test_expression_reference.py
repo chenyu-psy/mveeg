@@ -117,13 +117,13 @@ def test_zero_matching_is_exact():
 
 def test_near_null_pattern_cannot_define_a_reference(monkeypatch):
     settings = _settings()
-    original = analysis.compute_pattern_expression
+    original = analysis.expression_filters
 
-    def undefined_expression(*args, **kwargs):
-        expression, warnings = original(*args, **kwargs)
-        return np.full_like(expression, np.nan), warnings
+    def undefined_filters(*args, **kwargs):
+        filters, warnings = original(*args, **kwargs)
+        return np.full_like(filters, np.nan), warnings
 
-    monkeypatch.setattr(analysis, "compute_pattern_expression", undefined_expression)
+    monkeypatch.setattr(analysis, "expression_filters", undefined_filters)
     with pytest.raises(ValueError, match="nonfinite"):
         encode_subject(**settings)
 

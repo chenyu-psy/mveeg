@@ -220,6 +220,7 @@ class EncodingPipeline:
         target: str,
         conditions: Mapping[str, Sequence[object]],
         expression: Mapping[str, Sequence[object]] | None = None,
+        generalization: bool = False,
         file: str | Path,
         recompute: str = "never",
         n_jobs: int = 1,
@@ -231,6 +232,11 @@ class EncodingPipeline:
         expression: for each fold and time, the mean held-out expression of
         code-0 trials is subtracted, so 0 means "same as code-0 trials". Raw
         expression and condition differences are unchanged.
+
+        With ``generalization=True``, each fold model fitted at one time bin
+        also scores its held-out trials at every other time bin. Condition
+        means are written to ``generalization`` and, for referenced
+        components, ``referenced_generalization``.
         """
 
         self._refresh_dataset()
@@ -240,6 +246,8 @@ class EncodingPipeline:
             raise ValueError("target must be a non-empty post-transform metadata column.")
         if recompute not in {"never", "changed", "all"}:
             raise ValueError("recompute must be 'never', 'changed', or 'all'.")
+        if not isinstance(generalization, bool):
+            raise TypeError("generalization must be True or False.")
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -265,6 +273,7 @@ class EncodingPipeline:
             "target": target,
             "conditions": condition_map,
             "expression": expression_map,
+            "generalization": generalization,
         }
         # Recorded for every analysis: result files written before automatic
         # references lack the referenced tables and must be recomputed.
@@ -352,6 +361,7 @@ class EncodingPipeline:
                 seed=seed,
                 n_jobs=n_jobs,
                 progress=progress,
+                generalization=generalization,
             )
 
         expected_references = referenced_components(path)
