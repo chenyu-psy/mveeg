@@ -385,10 +385,8 @@ class Evidence:
     log_ml: float
     half_split: float
     ess: np.ndarray
-    mode: np.ndarray
     draws: np.ndarray
-    n_walkers: int = 0
-    stuck: int = 0
+    n_walkers: int
 
 
 def _stretch_mcmc(log_post, init, n_steps, rng, a=2.0, reset_at=()):
@@ -497,7 +495,7 @@ def integrate_bridge(
     d = model.dim
     if d == 0:
         val = float(model.log_post(np.zeros((1, 0)))[0])
-        return Evidence(val, 0.0, np.zeros(0), np.zeros(0), np.zeros((1, 0)), 1)
+        return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
     rng = np.random.default_rng(seed)
     W = n_walkers or max(4 * d, 24)
     W += W % 2
@@ -542,8 +540,6 @@ def integrate_bridge(
     )
     start = n_steps // 2  # first half is warm-up
     keep = chain[start:]
-    wmean = lps[start:].mean(0)
-    stuck = int((wmean < np.median(wmean) - (10 + d)).sum())
     ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
     draws = keep.reshape(-1, d)
     # split by time (first/second half of retained steps) so halves are nearly independent
@@ -572,9 +568,7 @@ def integrate_bridge(
 
     est1 = one(A, B, lpB)
     est2 = one(B, A, lpA)
-    return Evidence(
-        float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, res.x, draws, W, stuck
-    )
+    return Evidence(float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, draws, W)
 
 
 def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:

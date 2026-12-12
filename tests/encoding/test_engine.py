@@ -32,11 +32,10 @@ def _stats(Ys, Ls, K):
     return BinStats(A, B, C, sum(len(y) - 1 for y in Ys), K), Ys, Ls
 
 
-def _dense(model, Ls, Ys, var, H=None):
-    """log p(y | theta) from the dense N x N covariance V."""
+def _covariance(model, Ls, var, H=None):
+    """Dense N x N trial covariance (in noise units) implied by the variances."""
     ns = len(Ls[0])
-    N = len(Ls) * ns
-    V = np.eye(N)
+    V = np.eye(len(Ls) * ns)
     U_pop = np.vstack(Ls)[:, model.a]
     V += U_pop @ np.diag(var[model.ah]) @ U_pop.T
     H = np.diag(var[model.bh]) if H is None else H
@@ -44,6 +43,13 @@ def _dense(model, Ls, Ys, var, H=None):
         block = slice(s * ns, (s + 1) * ns)
         Ub = x[:, model.b]
         V[block, block] += Ub @ H @ Ub.T
+    return V
+
+
+def _dense(model, Ls, Ys, var, H=None):
+    """log p(y | theta) from the dense N x N covariance."""
+    V = _covariance(model, Ls, var, H)
+    N = len(V)
     Y = np.vstack(Ys)
     n_eff = N - len(Ls)
     p = Y.shape[1]
@@ -106,14 +112,8 @@ def test_sigma_integral_matches_numerical_integration():
     model = Model(st, ModelSpec((True, False), (True, True)))
     theta = rng.normal(size=model.dim) - 1
     ours = model.solve(theta[None])[0]
-    var = np.exp(theta)
+    V = _covariance(model, Ls, np.exp(theta))
     N = S * ns
-    V = np.eye(N)
-    U_pop = np.vstack(Ls)[:, model.a]
-    V += U_pop @ np.diag(var[model.ah]) @ U_pop.T
-    for s, x in enumerate(Ls):
-        block = slice(s * ns, (s + 1) * ns)
-        V[block, block] += x[:, model.b] @ np.diag(var[model.bh]) @ x[:, model.b].T
     # Restrict to the within-subject centered subspace with an orthonormal basis.
     bases = []
     for _ in range(S):
@@ -261,14 +261,6 @@ def test_reordered_model_is_the_same_model():
     )
 
 
-def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
-    codes = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2, 1.0]])
-    basis = residual_basis(codes)
-    assert basis.shape == (5, 2)
-    np.testing.assert_allclose(np.column_stack([np.ones(5), codes]).T @ basis, 0, atol=1e-12)
-    np.testing.assert_allclose(basis.T @ basis / 5, np.eye(2), atol=1e-12)
-
-
 def test_reordering_with_subject_deviations_on_a_subset_of_slopes():
     rng = np.random.default_rng(11)
     st, _, _ = _stats(
@@ -288,3 +280,11 @@ def test_reordering_with_subject_deviations_on_a_subset_of_slopes():
     w = full.corr_chol(theta)
     r23 = (w @ w.transpose(0, 2, 1))[:, 1, 2]
     np.testing.assert_allclose(np.tanh(mapped[:, perm.names.index("y10")]), r23, atol=1e-10)
+
+
+def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
+    codes = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2, 1.0]])
+    basis = residual_basis(codes)
+    assert basis.shape == (5, 2)
+    np.testing.assert_allclose(np.column_stack([np.ones(5), codes]).T @ basis, 0, atol=1e-12)
+    np.testing.assert_allclose(basis.T @ basis / 5, np.eye(2), atol=1e-12)

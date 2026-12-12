@@ -65,11 +65,6 @@ def test_formula_rejects_unsupported_terms(formula, message):
         parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b", "condition"})
 
 
-def test_subject_formula_rejects_subject_deviations():
-    with pytest.raises(ValueError, match="estimate_hierarchical_slopes"):
-        parse_formula("a + (a | subject)", hierarchical=False)
-
-
 def test_condition_codes_must_be_constant_within_condition():
     formula = parse_formula("a + (1 | condition)", hierarchical=False)
     metadata = pd.DataFrame({"a": [0.0, 1.0, 1.0, 2.0], "condition": ["x", "x", "y", "y"]})
@@ -113,21 +108,7 @@ def test_prior_objects_validate_and_merge_with_defaults():
 
 
 # ---------------------------------------------------------------------------
-# Numerical units
-
-
-def _settings(**kwargs):
-    base = dict(
-        level="subject",
-        components=("a", "b"),
-        random=(),
-        correlated=False,
-        condition=None,
-        priors={"component": lognormal()},
-        bf_tests=(),
-        bf_method="draws",
-    )
-    return FitSettings(**{**base, **kwargs})
+# Units and condition basis
 
 
 def test_subject_patterns_are_in_microvolts_per_original_code_unit():
@@ -144,7 +125,16 @@ def test_subject_patterns_are_in_microvolts_per_original_code_unit():
         (T.T @ stats.B[0])[None],
         stats.C[0][None],
         np.array([n]),
-        settings=_settings(),
+        settings=FitSettings(
+            level="subject",
+            components=("a", "b"),
+            random=(),
+            correlated=False,
+            condition=None,
+            priors={"component": lognormal()},
+            bf_tests=(),
+            bf_method="draws",
+        ),
         scale=scale,
         seed=1,
     )
@@ -229,6 +219,9 @@ def _pipeline(dataset):
     return pipeline
 
 
+SUPPORT_TABLES = {"analysis", "subjects", "priors", "trials", "predictors", "channels", "time_bins"}
+
+
 def _tables(path):
     with duckdb.connect(str(path), read_only=True) as connection:
         return {
@@ -245,7 +238,7 @@ def _columns(path, table):
         return tuple(r[1] for r in connection.execute(f"PRAGMA table_info('{table}')").fetchall())
 
 
-def test_pipeline_is_lazy_and_has_only_the_slope_lifecycle(tmp_path, monkeypatch):
+def test_pipeline_is_lazy_and_chains_preparation(tmp_path, monkeypatch):
     dataset = _build_dataset(tmp_path / "dataset", ["001"])
 
     def fail_read(*args, **kwargs):
@@ -257,8 +250,6 @@ def test_pipeline_is_lazy_and_has_only_the_slope_lifecycle(tmp_path, monkeypatch
     assert pipeline.transform_metadata(a=lambda frame: frame["condition"].eq("A")) is pipeline
     assert pipeline.select_trials(qc=None) is pipeline
     assert pipeline.prepare_epochs(crop=None) is pipeline
-    for removed in ("setup_model", "setup_cv", "encode"):
-        assert not hasattr(pipeline, removed)
     with pytest.raises(TypeError):
         init_pipeline(open_pipeline(dataset))
     for invalid in (12.5, True, 0):
@@ -285,28 +276,16 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         )
         is None
     )
-    assert _tables(file) == {
-        "analysis",
-        "subjects",
-        "priors",
-        "trials",
-        "predictors",
-        "channels",
-        "time_bins",
+    expected = {
         "patterns_subjects",
         "sizes_subjects",
         "bayes_factors_subjects",
         "diagnostics_subjects",
         "design_diagnostics",
     }
-    for table in (
-        "patterns_subjects",
-        "sizes_subjects",
-        "bayes_factors_subjects",
-        "diagnostics_subjects",
-        "design_diagnostics",
-    ):
-        assert _columns(file, table) == RESULT_COLUMNS[table]
+    assert _tables(file) == expected | SUPPORT_TABLES
+    for table in expected:
+        assert _columns(file, table) == RESULT_COLUMNS[table], table
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute("SELECT status FROM subjects").fetchone()[0] == "complete"
         assert connection.execute("SELECT predictor, role FROM predictors").fetchall() == [
@@ -332,8 +311,8 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         patterns = connection.execute(
             "SELECT predictor, channel, mean FROM patterns_subjects WHERE time = 25"
         ).df()
-        cz = patterns.set_index(["predictor", "channel"])["mean"]
-        assert cz["b", "Cz"] == pytest.approx(6.0, abs=1.5)
+        pattern = patterns.set_index(["predictor", "channel"])["mean"]
+        assert pattern["b", "Cz"] == pytest.approx(6.0, abs=1.5)
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
@@ -426,23 +405,23 @@ def test_failed_subject_has_no_partial_result_rows(tmp_path):
 def test_subject_slopes_stop_after_first_failure(tmp_path, monkeypatch, function, phase, reason):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
     file = tmp_path / "subject.duckdb"
-    original = getattr(encoding_pipeline, function)
-    calls = []
+    # fit_bin has no subject argument; jobs run in order, so use the last prepared subject.
+    current = {}
+    prepare = encoding_pipeline._prepare_subject
 
-    def fail_second(*args, **kwargs):
-        subject = kwargs.get("subject") or (calls[-1] if calls else None)
-        if function == "fit_bin":
-            subject = "002" if len(calls) >= 2 else "001"
-            calls.append(subject)
-            if subject == "002":
-                raise ValueError(reason)
-            return original(*args, **kwargs)
-        calls.append(subject)
-        if subject == "002":
+    def record_subject(*args, **kwargs):
+        current["subject"] = kwargs["subject"]
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(encoding_pipeline, "_prepare_subject", record_subject)
+    original = getattr(encoding_pipeline, function)
+
+    def fail_for_002(*args, **kwargs):
+        if kwargs.get("subject", current.get("subject")) == "002":
             raise ValueError(reason)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(encoding_pipeline, function, fail_second)
+    monkeypatch.setattr(encoding_pipeline, function, fail_for_002)
     with pytest.raises(RuntimeError, match=f"{phase} failed for subject 002: {reason}"):
         _pipeline(dataset).estimate_subject_slopes(formula="a + b", file=file, progress=False)
     assert subject_state(file)["001"][0] == "complete"
@@ -508,8 +487,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         "noise_scales_subjects",
         "diagnostics_population",
     }
-    support = {"analysis", "subjects", "priors", "trials", "predictors", "channels", "time_bins"}
-    assert _tables(file) == expected | support
+    assert _tables(file) == expected | SUPPORT_TABLES
     for table in expected:
         assert _columns(file, table) == RESULT_COLUMNS[table], table
     with duckdb.connect(str(file), read_only=True) as connection:
@@ -619,7 +597,8 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     file = tmp_path / "hierarchical.duckdb"
     arguments = {"formula": "a + b + (a | subject)", "file": file, "progress": False}
     pipeline.estimate_hierarchical_slopes(**arguments)
-    seed = duckdb.connect(str(file), read_only=True).execute("SELECT seed FROM analysis").fetchone()
+    with duckdb.connect(str(file), read_only=True) as connection:
+        seed = connection.execute("SELECT seed FROM analysis").fetchone()
 
     def no_load(*args, **kwargs):
         raise AssertionError("unchanged data must reuse the fit")

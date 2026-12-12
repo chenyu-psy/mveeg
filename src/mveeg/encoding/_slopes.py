@@ -140,11 +140,10 @@ def fit_bin(
     """
 
     K = len(settings.components)
-    # Each subject in its own noise units: the design is unchanged.
-    An = A
+    # Each subject in its own noise units: only the data are rescaled.
     Bn, Cn, sigma = normalize(A, B, C, n)
-    noise = pooled_noise_sd(An, Bn, Cn, n)
-    stats = BinStats(An, Bn, Cn.sum(0), int((np.asarray(n) - 1).sum()), K)
+    noise = pooled_noise_sd(A, Bn, Cn, n)
+    stats = BinStats(A, Bn, Cn.sum(0), int((np.asarray(n) - 1).sum()), K)
     spec = _full_spec(settings, noise)
     full = Model(stats, spec)
     evidence = integrate_bridge(full, seed=seed)
