@@ -79,11 +79,11 @@ float; read such files with `pd.read_csv(..., dtype_backend="numpy_nullable")`
 (raw preprocessing already does) or cast with `.astype("Int64")`. Changing a
 column's type after subjects are built requires rebuilding every subject.
 
-Datasets written by mveeg 0.4 (schema 2) are rejected. Convert each root once
+Datasets written by mveeg 0.4.0 (schema 2) are rejected. Convert each root once
 with the private helper `mveeg._dataset.migrate.migrate_schema2(root)`,
-prepared roots before the preprocessed roots built from them; it keeps
-artifact sidecars, review decisions, AutoReject state, and subject selections,
-and recomputes nothing.
+prepared roots before the preprocessed roots built from them; it keeps artifact
+sidecars, review decisions, AutoReject state, and subject selections, and
+recomputes nothing.
 
 The manifest records `subject_index`, task, stage, epoch/channel/time geometry,
 relative paths, the subject input fingerprint, and the dataset pipeline
