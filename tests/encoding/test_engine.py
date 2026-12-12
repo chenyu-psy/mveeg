@@ -1,0 +1,290 @@
+"""Exactness checks of the Bayesian slope engine against closed forms and grids."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from scipy.linalg import block_diag
+from scipy.special import logsumexp
+
+from mveeg.encoding._engine import (
+    BinStats,
+    FixedCorr,
+    Model,
+    ModelSpec,
+    integrate_bridge,
+    lkj_betas,
+    nested_log_bf,
+    permute_draws,
+    permuted_order,
+    permuted_spec,
+    permuted_stats,
+    residual_basis,
+)
+
+
+def _stats(Ys, Ls, K):
+    Ys = [y - y.mean(0) for y in Ys]
+    Ls = [x - x.mean(0) for x in Ls]
+    A = np.stack([x.T @ x for x in Ls])
+    B = np.stack([x.T @ y for x, y in zip(Ls, Ys, strict=True)])
+    C = sum(y.T @ y for y in Ys)
+    return BinStats(A, B, C, sum(len(y) - 1 for y in Ys), K), Ys, Ls
+
+
+def _covariance(model, Ls, var, H=None):
+    """Dense N x N trial covariance (in noise units) implied by the variances."""
+    ns = len(Ls[0])
+    V = np.eye(len(Ls) * ns)
+    U_pop = np.vstack(Ls)[:, model.a]
+    V += U_pop @ np.diag(var[model.ah]) @ U_pop.T
+    H = np.diag(var[model.bh]) if H is None else H
+    for s, x in enumerate(Ls):
+        block = slice(s * ns, (s + 1) * ns)
+        Ub = x[:, model.b]
+        V[block, block] += Ub @ H @ Ub.T
+    return V
+
+
+def _dense(model, Ls, Ys, var, H=None):
+    """log p(y | theta) from the dense N x N covariance."""
+    V = _covariance(model, Ls, var, H)
+    N = len(V)
+    Y = np.vstack(Ys)
+    n_eff = N - len(Ls)
+    p = Y.shape[1]
+    return (
+        model.const
+        - p / 2 * np.linalg.slogdet(V)[1]
+        - n_eff / 2 * np.linalg.slogdet(Y.T @ np.linalg.solve(V, Y))[1]
+    )
+
+
+def _grid_ml(model, axes):
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, len(axes))
+    lp = np.concatenate(
+        [model.log_post(c) for c in np.array_split(grid, max(1, len(grid) // 20000))]
+    )
+    return logsumexp(lp) + sum(np.log(a[1] - a[0]) for a in axes)
+
+
+def test_univariate_bayes_factor_matches_zellner_closed_form():
+    rng = np.random.default_rng(1)
+    n = 40
+    x = rng.normal(size=n)
+    y = 0.4 * x + rng.normal(size=n)
+    s = np.sqrt(np.mean((x - x.mean()) ** 2))
+    st, _, _ = _stats([y[:, None]], [(x / s)[:, None]], 1)
+    g = 0.3
+    m1 = Model(st, ModelSpec((True,), (False,), False, False))
+    m0 = Model(st, ModelSpec((False,), (False,), False, False))
+    ours = m1.solve(np.array([[np.log(g)]]))[0] - m0.solve(np.zeros((1, 0)))[0]
+    xc, yc = x - x.mean(), y - y.mean()
+    r2 = (xc @ yc) ** 2 / (xc @ xc * (yc @ yc))
+    gz = n * g
+    ref = (n - 2) / 2 * np.log1p(gz) - (n - 1) / 2 * np.log1p(gz * (1 - r2))
+    assert ours == pytest.approx(ref, abs=1e-9)
+
+
+def test_hierarchical_likelihood_matches_dense_covariance():
+    rng = np.random.default_rng(2)
+    S, ns, p, K, Cr = 3, 9, 2, 2, 2
+    st, Ys, Ls = _stats(
+        [rng.normal(size=(ns, p)) for _ in range(S)],
+        [rng.normal(size=(ns, K + Cr)) for _ in range(S)],
+        K,
+    )
+    model = Model(st, ModelSpec((True, False), (True, True)))
+    theta = rng.normal(size=model.dim) - 1
+    assert model.solve(theta[None])[0] == pytest.approx(
+        _dense(model, Ls, Ys, np.exp(theta)), abs=1e-8
+    )
+
+
+def test_sigma_integral_matches_numerical_integration():
+    rng = np.random.default_rng(3)
+    S, ns, K, Cr = 3, 9, 2, 2
+    st, Ys, Ls = _stats(
+        [rng.normal(size=(ns, 1)) for _ in range(S)],
+        [rng.normal(size=(ns, K + Cr)) for _ in range(S)],
+        K,
+    )
+    model = Model(st, ModelSpec((True, False), (True, True)))
+    theta = rng.normal(size=model.dim) - 1
+    ours = model.solve(theta[None])[0]
+    V = _covariance(model, Ls, np.exp(theta))
+    N = S * ns
+    # Restrict to the within-subject centered subspace with an orthonormal basis.
+    bases = []
+    for _ in range(S):
+        q, _ = np.linalg.qr(np.column_stack([np.ones(ns), rng.normal(size=(ns, ns - 1))]))
+        bases.append(q[:, 1:])
+    H = block_diag(*bases)
+    n_eff = N - S
+    Vr = H.T @ V @ H
+    yr = H.T @ np.vstack(Ys)[:, 0]
+    logdet = np.linalg.slogdet(Vr)[1]
+    quad = yr @ np.linalg.solve(Vr, yr)
+    peak = np.log(quad / n_eff)
+    grid = np.linspace(peak - 5, peak + 5, 20001)
+    log_f = -n_eff / 2 * np.log(2 * np.pi) - n_eff / 2 * grid - logdet / 2 - quad / 2 / np.exp(grid)
+    assert ours == pytest.approx(logsumexp(log_f) + np.log(grid[1] - grid[0]), abs=1e-6)
+
+
+def test_correlated_deviations_match_dense_covariance():
+    rng = np.random.default_rng(4)
+    S, ns, p, K, Cr = 3, 10, 2, 3, 2
+    st, Ys, Ls = _stats(
+        [rng.normal(size=(ns, p)) for _ in range(S)],
+        [rng.normal(size=(ns, K + Cr)) for _ in range(S)],
+        K,
+    )
+    model = Model(st, ModelSpec((True, False, True), (True, True, True), corr_sub=True))
+    theta = rng.normal(size=model.dim) - 1
+    theta[model.cs_idx] = [0.7, -0.4, 0.2]
+    var = np.exp(theta)
+    w = model.corr_chol(theta[None])[0]
+    sd = np.sqrt(var[model.bh])
+    H = np.diag(sd**2)
+    H[:3, :3] = np.diag(sd[:3]) @ (w @ w.T) @ np.diag(sd[:3])
+    assert model.solve(theta[None])[0] == pytest.approx(_dense(model, Ls, Ys, var, H), abs=1e-8)
+
+
+def _absent_random_slope(seed):
+    rng = np.random.default_rng(seed)
+    S, ns, p = 8, 60, 6
+    beta = rng.normal(size=p) * 0.3
+    Ls = [rng.normal(size=(ns, 1)) for _ in range(S)]
+    Ys = [x @ beta[None] + rng.normal(size=(ns, p)) for x in Ls]
+    return _stats(Ys, Ls, 1)[0]
+
+
+def test_bridge_matches_grid_with_absent_random_slope():
+    # Long-tailed posterior: the random-slope variance has no signal.
+    st = _absent_random_slope(5)
+    model = Model(st, ModelSpec((True,), (True,), r_slope=0.1, r_random=0.1))
+    grid = np.linspace(-34.9, 5.9, 800)
+    ref = _grid_ml(model, [grid, grid])
+    assert integrate_bridge(model, seed=1).log_ml == pytest.approx(ref, abs=0.1)
+
+
+def test_bridge_matches_grid_with_correlation_at_boundary():
+    rng = np.random.default_rng(6)
+    S, ns, p = 6, 80, 6
+    Ls = [rng.normal(size=(ns, 2)) for _ in range(S)]
+    devs = [rng.normal(size=p) * 0.4 for _ in range(S)]
+    Ys = [x @ np.stack([d, -d]) + rng.normal(size=(ns, p)) for x, d in zip(Ls, devs, strict=True)]
+    st = _stats(Ys, Ls, 2)[0]
+    model = Model(st, ModelSpec((False, False), (True, True), corr_sub=True, r_random=0.2))
+    gv = np.linspace(-12, 4, 120)
+    gz = np.linspace(-3.99, 3.99, 160)
+    ref = _grid_ml(model, [gv, gv, gz])
+    assert integrate_bridge(model, seed=2).log_ml == pytest.approx(ref, abs=0.15)
+
+
+def test_draws_bayes_factor_matches_grid():
+    st = _absent_random_slope(7)
+    spec = dict(r_slope=0.1, r_random=0.1)
+    full = Model(st, ModelSpec((True,), (True,), **spec))
+    reduced = Model(st, ModelSpec((True,), (False,), **spec))
+    grid = np.linspace(-34.9, 5.9, 800)
+    ref = _grid_ml(reduced, [grid]) - _grid_ml(full, [grid, grid])
+    draws = integrate_bridge(full, seed=3).draws
+    assert nested_log_bf(full, draws, reduced) == pytest.approx(ref, abs=0.15)
+
+
+@pytest.mark.parametrize("eta", [0.5, 1.0, 3.0])
+def test_lkj_partial_correlations_give_lkj_density(eta):
+    """Density over correlation matrices is proportional to det(R)^(eta - 1)."""
+    rng = np.random.default_rng(8)
+    st = BinStats(np.eye(3)[None], np.zeros((1, 3, 2)), np.eye(2), 10, 3)
+    model = Model(
+        st, ModelSpec((False,) * 3, (True,) * 3, False, False, corr_sub=True, lkj_eta=eta)
+    )
+    assert list(model.corr_beta) == lkj_betas(3, eta)
+
+    def corr(z):
+        th = np.zeros((1, model.dim))
+        th[0, model.cs_idx] = np.arctanh(z)
+        w = model.corr_chol(th)[0]
+        r = w @ w.T
+        return np.array([r[1, 0], r[2, 0], r[2, 1]])
+
+    values = []
+    for _ in range(6):
+        z = rng.uniform(-0.8, 0.8, size=3)
+        th = np.zeros((1, model.dim))
+        th[0, model.cs_idx] = np.arctanh(z)
+        # Prior over atanh z, back to z, then to R with a numerical Jacobian.
+        log_pz = (model.log_prior(th) - model._log_prior_var(th[:, model.var_idx]))[0]
+        log_pz -= np.log1p(-(z**2)).sum()
+        h = 1e-6
+        jac = np.column_stack([(corr(z + h * e) - corr(z - h * e)) / (2 * h) for e in np.eye(3)])
+        log_pr = log_pz - np.log(abs(np.linalg.det(jac)))
+        w = model.corr_chol(th)[0]
+        values.append(log_pr - (eta - 1) * np.log(np.linalg.det(w @ w.T)))
+    assert np.ptp(values) < 1e-6
+
+
+def test_fixed_correlation_with_two_slopes_is_the_independent_model():
+    rng = np.random.default_rng(9)
+    st, _, _ = _stats(
+        [rng.normal(size=(12, 3)) for _ in range(4)],
+        [rng.normal(size=(12, 4)) for _ in range(4)],
+        2,
+    )
+    correlated = Model(st, ModelSpec((True, True), (True, True), corr_sub=True))
+    independent = Model(st, ModelSpec((True, True), (True, True)))
+    fixed = FixedCorr(correlated, "y10")
+    theta = rng.normal(size=(5, independent.dim)) - 1
+    np.testing.assert_allclose(fixed.log_post(theta), independent.log_post(theta), atol=1e-9)
+
+
+def test_reordered_model_is_the_same_model():
+    rng = np.random.default_rng(10)
+    st, _, _ = _stats(
+        [rng.normal(size=(12, 3)) for _ in range(4)],
+        [rng.normal(size=(12, 5)) for _ in range(4)],
+        3,
+    )
+    spec = ModelSpec((True,) * 3, (True,) * 3, corr_sub=True, lkj_eta=2.0)
+    full = Model(st, spec)
+    order = [1, 2, 0]
+    perm = Model(permuted_stats(st, order), spec)
+    theta = rng.normal(size=(5, full.dim)) - 1
+    theta[:, full.cs_idx] = rng.uniform(-1, 1, size=(5, 3))
+    # The likelihood is unchanged; the LKJ prior over R is order-invariant
+    # (test_lkj_partial_correlations_give_lkj_density), but the densities over
+    # the two sets of partial correlations differ by their Jacobian.
+    np.testing.assert_allclose(
+        perm.solve(permute_draws(full, perm, theta, order)), full.solve(theta), atol=1e-8
+    )
+
+
+def test_reordering_with_subject_deviations_on_a_subset_of_slopes():
+    rng = np.random.default_rng(11)
+    st, _, _ = _stats(
+        [rng.normal(size=(12, 3)) for _ in range(4)],
+        [rng.normal(size=(12, 6)) for _ in range(4)],
+        4,
+    )
+    spec = ModelSpec((True,) * 4, (True, False, True, True), corr_sub=True)
+    full = Model(st, spec)
+    order = permuted_order(4, 2, 3)
+    perm = Model(permuted_stats(st, order), permuted_spec(spec, order))
+    theta = rng.normal(size=(5, full.dim)) - 1
+    theta[:, full.cs_idx] = rng.uniform(-1, 1, size=(5, 3))
+    mapped = permute_draws(full, perm, theta, order)
+    np.testing.assert_allclose(perm.solve(mapped), full.solve(theta), atol=1e-8)
+    # With the pair first, "y10" is the plain correlation of slopes 2 and 3.
+    w = full.corr_chol(theta)
+    r23 = (w @ w.transpose(0, 2, 1))[:, 1, 2]
+    np.testing.assert_allclose(np.tanh(mapped[:, perm.names.index("y10")]), r23, atol=1e-10)
+
+
+def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
+    codes = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2, 1.0]])
+    basis = residual_basis(codes)
+    assert basis.shape == (5, 2)
+    np.testing.assert_allclose(np.column_stack([np.ones(5), codes]).T @ basis, 0, atol=1e-12)
+    np.testing.assert_allclose(basis.T @ basis / 5, np.eye(2), atol=1e-12)

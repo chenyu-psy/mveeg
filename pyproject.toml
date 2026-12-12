@@ -12,6 +12,7 @@ license = { text = "MIT" }
 keywords = ["EEG", "encoding", "decoding", "neuroscience", "psychology"]
 dependencies = [
     "numpy>=2.2",
+    "scipy>=1.13",
     "pandas>=2.3",
     "duckdb>=1.5",
     "scikit-learn>=1.7",

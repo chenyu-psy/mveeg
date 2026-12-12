@@ -40,7 +40,7 @@ def test_preprocessing_public_api():
 
 def test_model_public_apis():
     assert set(mveeg.decoding.__all__) == {"DecodingPipeline", "init_pipeline"}
-    assert set(mveeg.encoding.__all__) == {"EncodingPipeline", "init_pipeline"}
+    assert set(mveeg.encoding.__all__) == {"EncodingPipeline", "init_pipeline", "lkj", "lognormal"}
     for pipeline in (mveeg.decoding.DecodingPipeline, mveeg.encoding.EncodingPipeline):
         assert hasattr(pipeline, "transform_metadata")
 

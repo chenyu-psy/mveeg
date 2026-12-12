@@ -717,6 +717,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pandas" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "tqdm" },
 ]
 
@@ -736,6 +737,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.2" },
     { name = "pandas", specifier = ">=2.3" },
     { name = "scikit-learn", specifier = ">=1.7" },
+    { name = "scipy", specifier = ">=1.13" },
     { name = "tqdm", specifier = ">=4.67" },
 ]
 

@@ -12,7 +12,9 @@ Each `analysis` table contains separate columns:
 - `mveeg_version`, the package version that created the analysis.
 
 Decoding result schema is currently 2 and Encoding result schema is currently
-1. Schema versions change only for incompatible stored-format changes.
+2 (mveeg 0.5.0, Bayesian slopes). Schema versions change only for incompatible
+stored-format changes. An Encoding file of another schema must be written to a
+new file or replaced with `recompute="all"`.
 
 Both files contain:
 
@@ -27,11 +29,15 @@ transaction. Failures retain a reason and no partial result rows.
 Preprocessing, Decoding, and Encoding stop on the first unhandled subject
 error. Result-producing model APIs record the failure before raising it;
 staged preprocessing datasets are aborted before the error is raised.
+`encoding.estimate_hierarchical_slopes()` is the exception: it pools all
+subjects into one fit, written in one transaction together with every
+subject's `complete` row, so a failure writes nothing and leaves an existing
+result unchanged.
 
 ## Trials and fixed tables
 
 `trials` always begins with `subject_index, epoch_index` followed by the
-analysis-specific role columns. Remaining experimental metadata is dynamic and
+analysis-specific role columns (Encoding has none). Remaining experimental metadata is dynamic and
 preserves its post-transform order. Decoding may restrict these dynamic columns
 with `store_metadata`; the fixed identity and role columns remain unchanged.
 Column types follow the dataset's [trial table](dataset.md#trial-table). Before
@@ -48,15 +54,11 @@ subjects in the same result file. Values are compared after the DuckDB round
 trip, so dtype differences and float rounding are ignored. Channels are matched
 by name, so subjects may store them in a different order.
 
-See [Decoding](decoding.md) and [Encoding](encoding.md) for their full tables.
-Encoding also saves zero-code reference results for every component whose
-condition design contains code 0. These additive tables keep raw scores and use
-distinct public trial counts; auxiliary reference projections are not
-independent trials. See the
-[reference contract](encoding.md#zero-code-expression-references).
-With `generalization=True`, Encoding also saves training-time by test-time
-condition means; see
-[temporal generalization](encoding.md#temporal-generalization).
+See [Decoding](decoding.md) and [Encoding](encoding.md#duckdb-tables) for
+their full tables. Encoding writes two kinds of files: per-subject results from
+`estimate_subject_slopes()` and one pooled result from
+`estimate_hierarchical_slopes()`. Table names ending in `_population` hold
+population-level results and names ending in `_subjects` one row per subject.
 
 ## Channel coordinates
 
@@ -84,6 +86,11 @@ Result paths without a `.duckdb` suffix get one appended, so
 - `changed` also recomputes subjects whose dataset files or derived metadata changed;
 - `all` recomputes every requested subject and may reset an incompatible configuration.
 
+`encoding.estimate_hierarchical_slopes()` has no `never`: its fit is reused or
+refitted whole. `changed` reuses it when the settings and every subject's
+input fingerprint are unchanged and refits when the subject set or any
+subject's data changed; `all` always refits.
+
 Generated seeds are stored and reused by later compatible runs. Decoding and
 Encoding deliberately retain their own subject-seed/RNG algorithms because
 they are independent analyses.
@@ -101,6 +108,11 @@ recompute.
 | `never` | Retained | Skipped |
 | `changed` | Deleted | Skipped |
 | `all` | Deleted | Skipped |
+
+For `encoding.estimate_hierarchical_slopes()`, excluding or restoring a
+subject changes the pooled subject set, so `changed` and `all` refit the whole
+model without that subject; with everyone excluded, the run warns and leaves
+the file unchanged.
 
 Deletion removes that subject's rows from every model-specific subject table
 and from `subjects` in one transaction; shared classifier, channel, component,

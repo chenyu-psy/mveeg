@@ -1,4 +1,4 @@
-"""Encoding pipeline, numerical model, and DuckDB contract."""
+"""Encoding pipeline: formula grammar, priors, Bayesian slope fits, and DuckDB contract."""
 
 from __future__ import annotations
 
@@ -12,534 +12,161 @@ import pytest
 
 import mveeg.encoding._pipeline as encoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
-from mveeg.encoding import EncodingPipeline, init_pipeline
-from mveeg.encoding._analysis import encode_subject
-from mveeg.encoding._metrics import (
-    compute_pattern_expression,
-    estimate_channel_covariance,
-    expression_filters,
-    fit_ridge,
-)
-from mveeg.encoding._prepare import build_design, parse_formula, validate_groups
+from mveeg._results.store import subject_state, table_exists
+from mveeg.encoding import EncodingPipeline, init_pipeline, lkj, lognormal
+from mveeg.encoding._engine import residual_basis
+from mveeg.encoding._prepare import build_design, parse_formula
+from mveeg.encoding._priors import LKJ, LogNormal, resolve_priors
+from mveeg.encoding._slopes import FitSettings, design_transform, fit_bin, subject_statistics
+from mveeg.encoding._storage import RESULT_COLUMNS, SUBJECT_TABLES
 from mveeg.prep import open_pipeline
 
+# ---------------------------------------------------------------------------
+# Formula grammar
 
-def test_formula_and_design_use_component_condition_roles():
-    metadata = pd.DataFrame(
-        {
-            "a": [1.0, 0.0, 1.0] * 3,
-            "b": [0.0, 1.0, 1.0] * 3,
-        }
-    )
-    labels = np.tile(["A", "B", "AB"], 3).astype(object)
-    parsed = parse_formula("1 + a * b", allowed_predictors=set(metadata.columns))
-    assert parsed == {
-        "predictors": ["a", "b", "a:b"],
-        "interactions": ["a:b"],
-    }
 
-    design = build_design(
-        metadata,
-        formula="1 + a + b",
-        training_labels=labels,
-        condition_order=["A", "B", "AB"],
-        penalty={"component": 1.0, "condition": 0.1},
+def test_formula_parses_theory_subject_and_condition_terms():
+    parsed = parse_formula(
+        "a * b + c + (a + b | subject) + (1 | condition)",
+        hierarchical=True,
+        allowed_predictors={"a", "b", "c", "condition"},
     )
-    assert design.predictors["role"].tolist() == [
-        "intercept",
-        "component",
-        "component",
-        "condition",
-        "condition",
-        "condition",
-    ]
-    assert design.predictors["penalty"].tolist() == [0.0, 1.0, 1.0, 0.1, 0.1, 0.1]
-    assert np.linalg.matrix_rank(design.matrix) < design.matrix.shape[1]
+    assert parsed.components == ("a", "b", "a:b", "c")
+    assert parsed.interactions == ("a:b",)
+    assert parsed.random == ("a", "b")
+    assert parsed.correlated
+    assert parsed.condition == "condition"
+    independent = parse_formula("a + b + (1 + b || subject)", hierarchical=True)
+    assert independent.random == ("b",) and not independent.correlated
+    assert parse_formula("a + (1 | subject)", hierarchical=True).random == ()
+    assert parse_formula("1 + a", hierarchical=False).components == ("a",)
 
 
 @pytest.mark.parametrize(
     "formula, message",
     [
-        ("pattern ~ 1 + a", "right-hand-side"),
-        ("1 + a + (1 | condition)", "Unsupported"),
-        ("0 + a", "always includes an intercept"),
-        ("1", "at least one component"),
+        ("y ~ a", "right-hand-side"),
+        ("0 + a", "always estimated per subject"),
+        ("(1 | condition)", "at least one numeric component"),
+        ("a + (b | subject)", "subset of the components"),
+        ("a + (a | subject) + (a || subject)", "only one"),
+        ("a + (1 | condition) + (1 | other)", "only one condition term"),
+        ("a + (a | condition)", "must be written"),
+        ("a + (1 || condition)", "must be written"),
+        ("a + (1 | subject_index)", "group subjects with 'subject'"),
+        ("a + (1 | a:b)", "grouping terms"),
+        ("a + (1 | missing)", "missing"),
+        ("a + b^2", "Unsupported"),
+        ("a + (a | subject", "Unbalanced"),
     ],
 )
-def test_formula_rejects_historical_or_unsupported_syntax(formula, message):
+def test_formula_rejects_unsupported_terms(formula, message):
     with pytest.raises(ValueError, match=message):
-        parse_formula(formula, allowed_predictors={"a", "condition"})
+        parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b", "condition"})
 
 
-def _encode_codes(metadata, labels, formula, *, folds=2):
-    rng = np.random.default_rng(0)
-    conditions = list(dict.fromkeys(labels))
-    return encode_subject(
-        subject="001",
-        data=rng.normal(size=(len(metadata), 2, 1)),
-        metadata=metadata,
-        training_labels=labels,
-        expression_labels=labels,
-        trial_ids=np.arange(len(metadata)),
-        times=np.array([25]),
-        condition_order=conditions,
-        formula=formula,
-        penalty={"component": 1.0, "condition": 0.1},
-        folds=folds,
-        seed=1,
-        progress=False,
-    )
+def test_condition_codes_must_be_constant_within_condition():
+    formula = parse_formula("a + (1 | condition)", hierarchical=False)
+    metadata = pd.DataFrame({"a": [0.0, 1.0, 1.0, 2.0], "condition": ["x", "x", "y", "y"]})
+    with pytest.raises(ValueError, match=r"vary within condition 'x'"):
+        build_design(metadata, formula, context="test")
 
 
-def test_duplicate_components_are_rejected_with_their_relation():
-    metadata = pd.DataFrame({"a": [0.0, 1.0] * 4, "duplicate": [0.0, 1.0] * 4})
-    labels = np.array(["A", "B"] * 4, dtype=object)
-    with pytest.raises(ValueError, match=r"aliased in the training trials: duplicate = a\."):
-        _encode_codes(metadata, labels, "1 + a + duplicate")
-
-
-def test_components_aliased_with_the_intercept_are_rejected():
-    # Every condition shows color, number, or both, so there is no "neither"
-    # condition and color + number - both is the intercept.
+def test_aliased_components_are_rejected_with_their_relation():
+    formula = parse_formula("color + number + both", hierarchical=False)
     codes = {"C": (1.0, 0.0, 0.0), "N": (0.0, 1.0, 0.0), "CN": (1.0, 1.0, 1.0)}
-    labels = np.array(list(codes) * 4, dtype=object)
     metadata = pd.DataFrame(
-        [dict(zip(["color", "number", "both"], codes[label], strict=True)) for label in labels]
+        [dict(zip(["color", "number", "both"], codes[c], strict=True)) for c in list(codes) * 3]
     )
     with pytest.raises(ValueError, match=r"both = color \+ number - intercept\."):
-        _encode_codes(metadata, labels, "1 + color + number + both")
-    _encode_codes(metadata, labels, "1 + color + number")
+        build_design(metadata, formula, context="test")
 
 
-def test_component_aliased_only_within_a_training_fold_is_rejected():
-    # x is nonzero in a single trial; the fold that holds it out trains on x == 0.
-    labels = np.array(["A", "B"] * 4, dtype=object)
-    metadata = pd.DataFrame({"a": [0.0, 1.0] * 4, "x": [0.0] * 7 + [1.0]})
-    with pytest.raises(ValueError, match=r"training trials of fold \d+: x = 0\."):
-        _encode_codes(metadata, labels, "1 + a + x")
+# ---------------------------------------------------------------------------
+# Priors
 
 
-def test_ridge_solves_designs_with_condition_overlap():
-    metadata = pd.DataFrame({"a": [0.0, 1.0] * 4})
-    labels = np.array(["A", "B"] * 4, dtype=object)
-    design = build_design(
-        metadata,
-        formula="1 + a",
-        training_labels=labels,
-        condition_order=["A", "B"],
-        penalty={"component": 1.0, "condition": 0.1},
-    )
-    assert np.linalg.matrix_rank(design.matrix) < design.matrix.shape[1]
-    beta = fit_ridge(
-        np.ones((len(metadata), 1, 1)),
-        design.matrix,
-        design.predictors["penalty"].to_numpy(),
-    )
-    assert np.isfinite(beta).all()
-
-
-def test_ridge_preserves_original_channel_scale():
-    x = np.repeat([0.0, 1.0], 10)
-    design = np.column_stack([np.ones(len(x)), x])
-    data = np.empty((len(x), 2, 1))
-    data[:, 0, 0] = 2.0 + 3.0 * x
-    data[:, 1, 0] = 20.0 + 30.0 * x
-    beta = fit_ridge(data, design, np.array([0.0, 1e-9]))
-    np.testing.assert_allclose(beta[:, 1], beta[:, 0] * 10.0, rtol=1e-10)
-
-
-def test_correlation_shrinkage_is_equivariant_to_channel_scaling():
-    rng = np.random.default_rng(4)
-    residuals = rng.multivariate_normal(
-        np.zeros(3),
-        np.array([[1.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 0.7]]),
-        size=80,
-    )
-    scales = np.array([0.2, 5.0, 2.0])
-    first = estimate_channel_covariance(residuals)
-    second = estimate_channel_covariance(residuals * scales)
-    np.testing.assert_allclose(
-        second.covariance,
-        scales[:, None] * first.covariance * scales[None, :],
-        rtol=1e-10,
-        atol=1e-12,
-    )
-    np.testing.assert_allclose(
-        second.precision,
-        (1 / scales)[:, None] * first.precision * (1 / scales)[None, :],
-        rtol=1e-10,
-        atol=1e-12,
-    )
-
-    data = rng.normal(size=(5, 3, 1))
-    beta = rng.normal(size=(2, 3, 1))
-    filters_a, _ = expression_filters(beta, first.precision[None, :, :])
-    filters_b, _ = expression_filters(beta * scales[None, :, None], second.precision[None, :, :])
-    expression_a = compute_pattern_expression(data, filters_a)
-    expression_b = compute_pattern_expression(data * scales[None, :, None], filters_b)
-    np.testing.assert_allclose(expression_a, expression_b, rtol=1e-10, atol=1e-12)
-
-
-def test_default_penalties_recover_a_b_and_combined_expression():
-    rng = np.random.default_rng(15)
-    condition = np.repeat(["A", "B", "AB"], 30)
-    a = np.isin(condition, ["A", "AB"]).astype(float)
-    b = np.isin(condition, ["B", "AB"]).astype(float)
-    metadata = pd.DataFrame({"a": a, "b": b})
-    pattern_a = np.array([1.5, 0.2, 0.0])
-    pattern_b = np.array([0.1, 1.4, 0.2])
-    data = (
-        0.4
-        + a[:, None, None] * pattern_a[None, :, None]
-        + b[:, None, None] * pattern_b[None, :, None]
-        + rng.normal(scale=0.12, size=(len(condition), 3, 1))
-    )
-    result = encode_subject(
-        subject="001",
-        data=data,
-        metadata=metadata,
-        training_labels=condition.astype(object),
-        expression_labels=condition.astype(object),
-        trial_ids=np.arange(len(condition)),
-        times=np.array([25]),
-        condition_order=["A", "B", "AB"],
-        formula="1 + a + b",
-        penalty={"component": 1.0, "condition": 0.1},
-        folds=5,
-        seed=3,
-        progress=False,
-    )
-    summary = (
-        result.tables["pattern_expression"]
-        .groupby(["expression_group", "component"])["expression"]
-        .mean()
-        .unstack()
-    )
-    assert summary.loc["A", "a"] > summary.loc["B", "a"]
-    assert summary.loc["AB", "a"] > summary.loc["B", "a"]
-    assert summary.loc["B", "b"] > summary.loc["A", "b"]
-    assert summary.loc["AB", "b"] > summary.loc["A", "b"]
-    assert summary.loc["A", "a"] > 0
-    assert summary.loc["B", "b"] > 0
-    assert (
-        result.tables["pattern_expression"].groupby(["epoch_index", "component"]).size().eq(1).all()
-    )
-    assert "fold" not in result.tables["coefficients"]
-
-
-def test_serial_and_parallel_folds_are_identical():
-    data, metadata, labels = _subject_arrays()
-    settings = {
-        "subject": "001",
-        "data": data,
-        "metadata": metadata,
-        "training_labels": labels,
-        "expression_labels": labels,
-        "trial_ids": np.arange(len(labels)),
-        "times": np.array([25, 75]),
-        "condition_order": ["A", "B", "AB"],
-        "formula": "1 + a + b",
-        "penalty": {"component": 1.0, "condition": 0.1},
-        "folds": 3,
-        "seed": 8,
-        "progress": False,
-    }
-    serial = encode_subject(**settings, n_jobs=1)
-    parallel = encode_subject(**settings, n_jobs=2)
-    pd.testing.assert_frame_equal(serial.predictors, parallel.predictors)
-    for table in serial.tables:
-        pd.testing.assert_frame_equal(serial.tables[table], parallel.tables[table])
-
-
-def test_heldout_trial_cannot_change_its_fold_model():
-    data, metadata, labels = _subject_arrays()
-    settings = {
-        "subject": "001",
-        "metadata": metadata,
-        "training_labels": labels,
-        "expression_labels": labels,
-        "trial_ids": np.arange(len(labels)),
-        "times": np.array([25, 75]),
-        "condition_order": ["A", "B", "AB"],
-        "formula": "1 + a + b",
-        "penalty": {"component": 1.0, "condition": 0.1},
-        "folds": 3,
-        "seed": 8,
-        "progress": False,
-    }
-    first = encode_subject(data=data, **settings).tables["pattern_expression"]
-    heldout_fold = int(first.loc[first["epoch_index"].eq(0), "fold"].iloc[0])
-
-    changed = data.copy()
-    changed[0] += 100
-    second = encode_subject(data=changed, **settings).tables["pattern_expression"]
-    same_fold = first["fold"].eq(heldout_fold) & first["epoch_index"].ne(0)
-    pd.testing.assert_frame_equal(
-        first.loc[same_fold].reset_index(drop=True),
-        second.loc[same_fold].reset_index(drop=True),
-    )
-    assert not np.allclose(
-        first.loc[first["epoch_index"].eq(0), "expression"],
-        second.loc[second["epoch_index"].eq(0), "expression"],
-    )
-
-
-def test_pipeline_is_lazy_chained_and_validates_model_settings(tmp_path, monkeypatch):
-    dataset = _build_dataset(tmp_path / "dataset", ["001"])
-
-    def fail_read(*args, **kwargs):
-        raise AssertionError("init_pipeline must not load epochs")
-
-    monkeypatch.setattr(mne, "read_epochs", fail_read)
-    pipeline = init_pipeline(dataset)
-    assert isinstance(pipeline, EncodingPipeline)
-    assert pipeline.subject_indices == ("001",)
-    assert pipeline.transform_metadata(a=lambda frame: frame["condition"].eq("A")) is pipeline
-    assert pipeline.select_trials(qc=None) is pipeline
-    assert pipeline.prepare_epochs(crop=None) is pipeline
-    assert pipeline.setup_model() is pipeline
-    assert pipeline.setup_cv() is pipeline
+def test_prior_objects_validate_and_merge_with_defaults():
+    assert lognormal() == LogNormal(median=0.5, factor=10.0)
+    assert lkj() == LKJ(eta=1.0)
     with pytest.raises(TypeError):
-        init_pipeline(open_pipeline(dataset))
-    assert pipeline.setup_model(penalty={"component": 10}) is pipeline
-    assert pipeline._model["penalty"] == {"component": 10.0, "condition": 0.1}
-    assert pipeline.setup_model(penalty={"component": 0.0}) is pipeline
-    with pytest.raises(ValueError, match="accepts only"):
-        pipeline.setup_model(penalty={"components": 1.0})
-    with pytest.raises(ValueError, match="condition penalty must be > 0"):
-        pipeline.setup_model(penalty={"condition": 0.0})
-    with pytest.raises(ValueError, match="component penalty must be >= 0"):
-        pipeline.setup_model(penalty={"component": -1.0})
-    assert pipeline.prepare_epochs(crop=(None, 0.5), time_bin=50.0) is pipeline
-    assert pipeline._epoch_preparation["crop"] == [None, 0.5]
-    assert pipeline._epoch_preparation["time_bin"] == 50
-    for invalid in (12.5, True, 0):
-        with pytest.raises(ValueError, match="whole number of milliseconds"):
-            pipeline.prepare_epochs(time_bin=invalid)
-    with pytest.raises(ValueError, match="finite increasing"):
-        pipeline.prepare_epochs(crop=(0.5, 0.1))
+        lognormal(0.5, 10)  # keyword-only: brms reads positional values as meanlog/sdlog
+    for bad in ({"median": 0}, {"factor": 1}, {"median": float("inf")}):
+        with pytest.raises(ValueError):
+            lognormal(**bad)
+    with pytest.raises(ValueError):
+        lkj(0)
+    classes = {"population": LogNormal, "random_correlation": LKJ}
+    priors = resolve_priors({"population": lognormal(median=1)}, classes=classes, function="f")
+    assert priors == {"population": lognormal(median=1), "random_correlation": lkj(1)}
+    with pytest.raises(ValueError, match="no prior class 'random'"):
+        resolve_priors({"random": lognormal()}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="lkj"):
+        resolve_priors({"random_correlation": lognormal()}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="lognormal"):
+        resolve_priors({"population": "lognormal(0.5, 10)"}, classes=classes, function="f")
 
 
-def test_pipeline_writes_public_duckdb_and_condition_view(tmp_path):
-    dataset = _build_dataset(tmp_path / "dataset", ["001"])
-    result_file = tmp_path / "encoding.duckdb"
-    pipeline = _pipeline(dataset)
-    assert (
-        pipeline.encode(
-            formula="1 + a + b",
-            target="condition",
-            conditions={"A": ["A"], "B": ["B"], "AB": ["AB"]},
-            expression={"A": ["A"], "B": ["B"], "AB": ["AB"], "probe": ["P"]},
-            file=result_file,
-            progress=False,
-        )
-        is None
+# ---------------------------------------------------------------------------
+# Units and condition basis
+
+
+def test_subject_patterns_are_in_microvolts_per_original_code_unit():
+    rng = np.random.default_rng(0)
+    n, p = 400, 5
+    codes = np.column_stack([rng.choice([0.0, 2.0], n), rng.choice([0.0, 1.0, 3.0], n)])
+    beta = np.array([[3.0, -2.0, 1.0, 0.0, 2.5], [-1.0, 0.5, 2.0, 1.5, 0.0]])  # µV per unit
+    data = (codes @ beta + rng.normal(size=(n, p)))[:, :, None]
+    stats = subject_statistics(data, codes, None, {})
+    scale = np.sqrt(stats.code_ms)
+    T = design_transform(2, scale, {}, [])
+    rows = fit_bin(
+        (T.T @ stats.A @ T)[None],
+        (T.T @ stats.B[0])[None],
+        stats.C[0][None],
+        np.array([n]),
+        settings=FitSettings(
+            level="subject",
+            components=("a", "b"),
+            random=(),
+            correlated=False,
+            condition=None,
+            priors={"component": lognormal()},
+            bf_tests=(),
+            bf_method="draws",
+        ),
+        scale=scale,
+        seed=1,
     )
-
-    with duckdb.connect(str(result_file), read_only=True) as connection:
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema='main' AND table_type='BASE TABLE'"
-            ).fetchall()
-        }
-        views = {
-            row[0]
-            for row in connection.execute(
-                "SELECT table_name FROM information_schema.views WHERE table_schema='main'"
-            ).fetchall()
-        }
-        assert tables == {
-            "analysis",
-            "subjects",
-            "trials",
-            "predictors",
-            "channels",
-            "time_bins",
-            "coefficients",
-            "pattern_expression",
-            "design_diagnostics",
-            "covariance_diagnostics",
-            # a and b both have code 0, so both get automatic references.
-            "referenced_pattern_expression",
-            "expression_references",
-            "expression_reference_trials",
-        }
-        assert {
-            "condition_pattern_expression",
-            "condition_referenced_pattern_expression",
-            "fold_condition_referenced_pattern_expression",
-        } <= views
-        assert connection.execute("SELECT status FROM subjects").fetchone()[0] == "complete"
-        assert connection.execute(
-            "SELECT DISTINCT role FROM predictors ORDER BY role"
-        ).fetchall() == [("component",), ("condition",), ("intercept",)]
-        assert (
-            connection.execute(
-                "SELECT COUNT(*) FROM coefficients WHERE predictor LIKE 'condition[%]'"
-            ).fetchone()[0]
-            > 0
-        )
-        assert (
-            connection.execute(
-                "SELECT COUNT(*) FROM trials WHERE condition='P' AND training_group IS NULL"
-            ).fetchone()[0]
-            == 3
-        )
-        n_expression = connection.execute("SELECT COUNT(*) FROM pattern_expression").fetchone()[0]
-        n_trials = connection.execute("SELECT COUNT(*) FROM trials").fetchone()[0]
-        n_times = connection.execute("SELECT COUNT(*) FROM time_bins").fetchone()[0]
-        assert n_expression == n_trials * n_times * 2
-        assert (
-            connection.execute(
-                "SELECT MAX(n_trials) FROM condition_pattern_expression WHERE condition='probe'"
-            ).fetchone()[0]
-            == 3
-        )
-        config = json.loads(
-            connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
-        )
-        assert config["metadata_variables"] == ["a", "b"]
-        assert config["model"] == {
-            "penalty": {"component": 0.0, "condition": 0.1},
-            "method": "orthogonal",
-            "weights": {"A": 1 / 3, "B": 1 / 3, "AB": 1 / 3},
-        }
-
-
-def test_pipeline_incrementally_adds_subject_and_rejects_config_change(tmp_path):
-    dataset = _build_dataset(tmp_path / "dataset", ["001"])
-    result_file = tmp_path / "encoding.duckdb"
-    pipeline = _pipeline(dataset)
-    arguments = {
-        "formula": "1 + a + b",
-        "target": "condition",
-        "conditions": {"A": ["A"], "B": ["B"], "AB": ["AB"]},
-        "file": result_file,
-        "progress": False,
-    }
-    pipeline.encode(**arguments)
-    with duckdb.connect(str(result_file), read_only=True) as connection:
-        original = connection.execute(
-            "SELECT * FROM coefficients WHERE subject_index='001' ORDER BY ALL"
-        ).df()
-
-    _extend_dataset(dataset, "002")
-    pipeline.encode(**arguments)
-    with duckdb.connect(str(result_file), read_only=True) as connection:
-        assert connection.execute(
-            "SELECT subject_index, status FROM subjects ORDER BY subject_index"
-        ).fetchall() == [("001", "complete"), ("002", "complete")]
-        saved = connection.execute(
-            "SELECT * FROM coefficients WHERE subject_index='001' ORDER BY ALL"
-        ).df()
-    pd.testing.assert_frame_equal(original, saved)
-
-    with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.encode(**{**arguments, "formula": "1 + a"})
-    pipeline.encode(**{**arguments, "formula": "1 + a", "recompute": "all"})
-
-
-def test_failed_subject_has_no_partial_result_rows(tmp_path):
-    dataset = _build_dataset(tmp_path / "dataset", ["001"])
-    result_file = tmp_path / "failed.duckdb"
-    pipeline = _pipeline(dataset)
-    with pytest.raises(RuntimeError, match="failed for subject 001"):
-        pipeline.encode(
-            formula="1 + a + b",
-            target="condition",
-            conditions={"A": ["A"], "missing": ["missing"]},
-            file=result_file,
-            progress=False,
-        )
-
-    with duckdb.connect(str(result_file), read_only=True) as connection:
-        status, reason = connection.execute(
-            "SELECT status, reason FROM subjects WHERE subject_index='001'"
-        ).fetchone()
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema='main' AND table_type='BASE TABLE'"
-            ).fetchall()
-        }
-    assert status == "failed"
-    assert reason
-    assert tables == {"analysis", "subjects"}
-
-
-@pytest.mark.parametrize(
-    ("function", "phase", "reason"),
-    [
-        ("_prepare_subject", "preparation", "synthetic preparation failure"),
-        ("encode_subject", "model fitting", "synthetic model failure"),
-        ("write_subject", "result persistence", "synthetic persistence failure"),
-    ],
-)
-def test_pipeline_stops_after_first_subject_failure(tmp_path, monkeypatch, function, phase, reason):
-    dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
-    result_file = tmp_path / "encoding.duckdb"
-    pipeline = _pipeline(dataset)
-    original = getattr(encoding_pipeline, function)
-    calls = []
-
-    def fail_second(*args, **kwargs):
-        calls.append(kwargs["subject"])
-        if kwargs["subject"] == "002":
-            raise ValueError(reason)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(encoding_pipeline, function, fail_second)
-    with pytest.raises(RuntimeError, match=f"Encoding {phase} failed for subject 002: {reason}"):
-        pipeline.encode(
-            formula="1 + a + b",
-            target="condition",
-            conditions={"A": ["A"], "B": ["B"], "AB": ["AB"]},
-            file=result_file,
-            progress=False,
-        )
-
-    assert calls == ["001", "002"]
-    with duckdb.connect(str(result_file), read_only=True) as connection:
-        states = connection.execute(
-            "SELECT subject_index, status, reason FROM subjects ORDER BY subject_index"
-        ).fetchall()
-    assert states == [("001", "complete", None), ("002", "failed", reason)]
-
-
-def test_group_validation_keeps_training_and_expression_independent():
-    conditions, expression = validate_groups(
-        {"training": ["A", "B"]},
-        {"low": ["A"], "high": ["B"], "probe": ["P"]},
+    table = pd.DataFrame(rows["patterns_subjects"]).pivot(
+        index="predictor", columns="channel", values="mean"
     )
-    assert conditions == {"training": ["A", "B"]}
-    assert expression == {"low": ["A"], "high": ["B"], "probe": ["P"]}
-    with pytest.raises(ValueError, match="must include every"):
-        validate_groups({"training": ["A", "B"]}, {"only_a": ["A"]})
+    xc = codes - codes.mean(0)
+    ols = np.linalg.lstsq(xc, data[:, :, 0] - data[:, :, 0].mean(0), rcond=None)[0]
+    np.testing.assert_allclose(table.loc[["a", "b"]].to_numpy(), ols, atol=0.02)
+    assert (pd.DataFrame(rows["patterns_subjects"])["lo"] < table.to_numpy().min()).any()
 
 
-def _subject_arrays():
-    rng = np.random.default_rng(12)
-    condition = np.repeat(["A", "B", "AB"], 12)
-    a = np.isin(condition, ["A", "AB"]).astype(float)
-    b = np.isin(condition, ["B", "AB"]).astype(float)
-    metadata = pd.DataFrame({"a": a, "b": b})
-    data = rng.normal(scale=0.2, size=(len(condition), 3, 2))
-    data += a[:, None, None] * np.array([1.0, 0.2, 0.0])[None, :, None]
-    data += b[:, None, None] * np.array([0.1, 1.0, 0.2])[None, :, None]
-    return data, metadata, condition.astype(object)
+def test_condition_basis_maps_dummies_to_the_fixed_residual_space():
+    conditions = {"x": (0.0,), "y": (1.0,), "z": (2.0,), "w": (0.0,)}
+    T = design_transform(1, np.array([2.0]), conditions, ["y", "w"])
+    basis = residual_basis(np.array(list(conditions.values())))
+    np.testing.assert_allclose(T[1:, 1:], basis[[1, 3]])
+    assert T[0, 0] == 0.5
+
+
+# ---------------------------------------------------------------------------
+# Synthetic dataset
 
 
 def _epochs(subject: str) -> mne.EpochsArray:
     rng = np.random.default_rng(int(subject))
-    labels = np.repeat(["A", "B", "AB", "P"], [6, 6, 6, 3])
+    labels = np.repeat(["A", "B", "AB", "P"], [10, 10, 10, 6])
     a = np.isin(labels, ["A", "AB"]).astype(float)
     b = np.isin(labels, ["B", "AB"]).astype(float)
-    data = rng.normal(scale=0.2, size=(len(labels), 3, 11))
-    data += a[:, None, None] * np.array([1.0, 0.2, 0.0])[None, :, None]
-    data += b[:, None, None] * np.array([0.1, 1.0, 0.2])[None, :, None]
+    data = rng.normal(scale=2.0, size=(len(labels), 3, 11))
+    data += a[:, None, None] * np.array([6.0, 1.0, 0.0])[None, :, None]
+    data += b[:, None, None] * np.array([0.5, 6.0, 1.0])[None, :, None]
     info = mne.create_info(["Fz", "Cz", "Pz"], sfreq=100, ch_types="eeg")
     info.set_montage("standard_1020")
     metadata = pd.DataFrame(
@@ -551,14 +178,10 @@ def _epochs(subject: str) -> mne.EpochsArray:
         }
     )
     return mne.EpochsArray(
-        data,
+        data * 1e-6,  # µV-sized signals in MNE's volts
         info,
         events=np.column_stack(
-            [
-                np.arange(len(labels)) * 20,
-                np.zeros(len(labels), dtype=int),
-                np.ones(len(labels), dtype=int),
-            ]
+            [np.arange(len(labels)) * 20, np.zeros(len(labels), int), np.ones(len(labels), int)]
         ),
         event_id={"epoch_index": 1},
         tmin=0,
@@ -567,7 +190,7 @@ def _epochs(subject: str) -> mne.EpochsArray:
     )
 
 
-def _build_dataset(root, subjects):
+def _build_dataset(root, subjects, reused=()):
     builder = DatasetBuilder(
         root,
         task="task",
@@ -575,29 +198,15 @@ def _build_dataset(root, subjects):
         pipeline_fingerprint="pipeline",
         pipeline_spec={"stage": "test"},
         recompute="never",
-        subject_indices=subjects,
+        subject_indices=[*reused, *subjects],
         complete_subject_set=True,
     )
+    for subject in reused:
+        builder.record_reused(subject)
     for subject in subjects:
         builder.write_subject(subject, _epochs(subject), input_fingerprint=f"input-{subject}")
     builder.finish()
     return root
-
-
-def _extend_dataset(root, subject):
-    builder = DatasetBuilder(
-        root,
-        task="task",
-        stage="preprocessed",
-        pipeline_fingerprint="pipeline",
-        pipeline_spec={"stage": "test"},
-        recompute="never",
-        subject_indices=["001", subject],
-        complete_subject_set=True,
-    )
-    builder.record_reused("001")
-    builder.write_subject(subject, _epochs(subject), input_fingerprint=f"input-{subject}")
-    builder.finish()
 
 
 def _pipeline(dataset):
@@ -607,55 +216,237 @@ def _pipeline(dataset):
         b=lambda frame: frame["condition"].isin(["B", "AB"]).astype(float),
     )
     pipeline.prepare_epochs(crop=None, time_bin=50)
-    pipeline.setup_cv(folds=2, seed=4)
     return pipeline
 
 
-@pytest.fixture
-def exclusion_analysis(tmp_path):
-    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+SUPPORT_TABLES = {"analysis", "subjects", "priors", "trials", "predictors", "channels", "time_bins"}
+
+
+def _tables(path):
+    with duckdb.connect(str(path), read_only=True) as connection:
+        return {
+            row[0]
+            for row in connection.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema='main' AND table_type='BASE TABLE'"
+            ).fetchall()
+        }
+
+
+def _columns(path, table):
+    with duckdb.connect(str(path), read_only=True) as connection:
+        return tuple(r[1] for r in connection.execute(f"PRAGMA table_info('{table}')").fetchall())
+
+
+def test_pipeline_is_lazy_and_chains_preparation(tmp_path, monkeypatch):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+
+    def fail_read(*args, **kwargs):
+        raise AssertionError("init_pipeline must not load epochs")
+
+    monkeypatch.setattr(mne, "read_epochs", fail_read)
+    pipeline = init_pipeline(dataset)
+    assert isinstance(pipeline, EncodingPipeline)
+    assert pipeline.transform_metadata(a=lambda frame: frame["condition"].eq("A")) is pipeline
+    assert pipeline.select_trials(qc=None) is pipeline
+    assert pipeline.prepare_epochs(crop=None) is pipeline
+    with pytest.raises(TypeError):
+        init_pipeline(open_pipeline(dataset))
+    for invalid in (12.5, True, 0):
+        with pytest.raises(ValueError, match="whole number of milliseconds"):
+            pipeline.prepare_epochs(time_bin=invalid)
+
+
+# ---------------------------------------------------------------------------
+# estimate_subject_slopes
+
+
+def test_subject_slopes_write_the_documented_tables(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+    file = tmp_path / "subject.duckdb"
     pipeline = _pipeline(dataset)
-    file = tmp_path / "result.duckdb"
-    arguments = dict(
-        formula="1 + a + b",
-        target="condition",
-        conditions={"A": ["A"], "B": ["B"], "AB": ["AB"]},
-        expression={"A": ["A"], "B": ["B"], "AB": ["AB"], "probe": ["P"]},
-        file=file,
-        progress=False,
+    assert (
+        pipeline.estimate_subject_slopes(
+            formula="a + b + (1 | condition)",
+            prior={"condition": lognormal(median=1.0, factor=5)},
+            bf_tests=["component"],
+            file=file,
+            seed=3,
+            progress=False,
+        )
+        is None
     )
-    return open_pipeline(dataset), pipeline, arguments
+    expected = {
+        "patterns_subjects",
+        "sizes_subjects",
+        "bayes_factors_subjects",
+        "diagnostics_subjects",
+        "design_diagnostics",
+    }
+    assert _tables(file) == expected | SUPPORT_TABLES
+    for table in expected:
+        assert _columns(file, table) == RESULT_COLUMNS[table], table
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute("SELECT status FROM subjects").fetchone()[0] == "complete"
+        assert connection.execute("SELECT predictor, role FROM predictors").fetchall() == [
+            ("a", "component"),
+            ("b", "component"),
+            ("condition", "condition"),
+        ]
+        assert connection.execute(
+            "SELECT class, distribution, median, factor FROM priors ORDER BY class"
+        ).fetchall() == [
+            ("component", "lognormal", 0.5, 10.0),
+            ("condition", "lognormal", 1.0, 5.0),
+        ]
+        assert connection.execute(
+            "SELECT DISTINCT class FROM sizes_subjects ORDER BY class"
+        ).fetchall() == [("component",), ("condition",)]
+        bf = connection.execute(
+            "SELECT component, MIN(log_bf) FROM bayes_factors_subjects GROUP BY component "
+            "ORDER BY component"
+        ).fetchall()
+        # 6 µV patterns against 2 µV noise: decisive evidence for both components.
+        assert [c for c, _ in bf] == ["a", "b"] and all(v > 5 for _, v in bf)
+        patterns = connection.execute(
+            "SELECT predictor, channel, mean FROM patterns_subjects WHERE time = 25"
+        ).df()
+        pattern = patterns.set_index(["predictor", "channel"])["mean"]
+        assert pattern["b", "Cz"] == pytest.approx(6.0, abs=1.5)
+        config = json.loads(
+            connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
+        )
+        assert connection.execute("SELECT seed FROM analysis").fetchone()[0] == 3
+    assert config["analysis"] == "subject_slopes"
+    assert config["prior"] == {
+        "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
+        "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
+    }
+    assert config["sampler"]["n_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
+    assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
+
+
+def test_subject_slopes_without_bf_tests_have_no_bf_table(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+    file = tmp_path / "subject.duckdb"
+    _pipeline(dataset).estimate_subject_slopes(formula="a + b", file=file, progress=False)
+    assert "bayes_factors_subjects" not in _tables(file)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute("SELECT class FROM priors").fetchall() == [("component",)]
+
+
+def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+    file = tmp_path / "subject.duckdb"
+    pipeline = _pipeline(dataset)
+    arguments = {"formula": "a + b", "file": file, "progress": False}
+    pipeline.estimate_subject_slopes(**arguments)
+    query = "SELECT * FROM patterns_subjects WHERE subject_index='001' ORDER BY ALL"
+    with duckdb.connect(str(file), read_only=True) as connection:
+        original = connection.execute(query).df()
+
+    _build_dataset(dataset, ["002"], reused=["001"])
+    pipeline.estimate_subject_slopes(**arguments)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute(
+            "SELECT subject_index, status FROM subjects ORDER BY subject_index"
+        ).fetchall() == [("001", "complete"), ("002", "complete")]
+        pd.testing.assert_frame_equal(original, connection.execute(query).df())
+
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_subject_slopes(**{**arguments, "formula": "a"})
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
+    pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute(
+            "SELECT DISTINCT predictor FROM patterns_subjects"
+        ).fetchall() == [("a",)]
+
+
+def test_subject_slopes_validate_arguments(tmp_path):
+    pipeline = _pipeline(_build_dataset(tmp_path / "dataset", ["001"]))
+    file = tmp_path / "x.duckdb"
+    cases = [
+        ({"formula": "a + (a | subject)"}, ValueError, "estimate_hierarchical_slopes"),
+        ({"bf_tests": ["population"]}, ValueError, "no bf_tests"),
+        ({"bf_tests": "component"}, TypeError, "list"),
+        ({"bf_method": "sddr"}, ValueError, "bf_method"),
+        ({"recompute": "sometimes"}, ValueError, "recompute"),
+        ({"prior": {"random": lognormal()}}, ValueError, "no prior class"),
+        ({"seed": -1}, ValueError, "seed"),
+    ]
+    for arguments, error, message in cases:
+        with pytest.raises(error, match=message):
+            pipeline.estimate_subject_slopes(
+                **{"formula": "a + b", "file": file, "progress": False, **arguments}
+            )
+
+
+def test_failed_subject_has_no_partial_result_rows(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+    file = tmp_path / "failed.duckdb"
+    with pytest.raises(RuntimeError, match="preparation failed for subject 001"):
+        _pipeline(dataset).estimate_subject_slopes(formula="a + missing", file=file, progress=False)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        status, reason = connection.execute("SELECT status, reason FROM subjects").fetchone()
+    assert status == "failed" and "missing" in reason
+    assert _tables(file) == {"analysis", "subjects", "priors"}
+
+
+@pytest.mark.parametrize(
+    ("function", "phase", "reason"),
+    [
+        ("_prepare_subject", "preparation", "synthetic preparation failure"),
+        ("fit_bin", "model fitting", "synthetic model failure"),
+        ("write_subject", "result persistence", "synthetic persistence failure"),
+    ],
+)
+def test_subject_slopes_stop_after_first_failure(tmp_path, monkeypatch, function, phase, reason):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
+    file = tmp_path / "subject.duckdb"
+    # fit_bin has no subject argument; jobs run in order, so use the last prepared subject.
+    current = {}
+    prepare = encoding_pipeline._prepare_subject
+
+    def record_subject(*args, **kwargs):
+        current["subject"] = kwargs["subject"]
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(encoding_pipeline, "_prepare_subject", record_subject)
+    original = getattr(encoding_pipeline, function)
+
+    def fail_for_002(*args, **kwargs):
+        if kwargs.get("subject", current.get("subject")) == "002":
+            raise ValueError(reason)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(encoding_pipeline, function, fail_for_002)
+    with pytest.raises(RuntimeError, match=f"{phase} failed for subject 002: {reason}"):
+        _pipeline(dataset).estimate_subject_slopes(formula="a + b", file=file, progress=False)
+    assert subject_state(file)["001"][0] == "complete"
+    assert subject_state(file)["002"][0] == "failed"
+    assert "003" not in subject_state(file)
 
 
 @pytest.mark.parametrize("recompute", ["never", "changed", "all"])
-def test_subject_exclusions_skip_inputs_and_obey_recompute(
-    exclusion_analysis, monkeypatch, recompute
-):
-    from mveeg._results.store import subject_state, table_exists
-    from mveeg.encoding._storage import SUBJECT_TABLES
-
-    selection, pipeline, arguments = exclusion_analysis
-    file = arguments["file"]
-    pipeline.encode(**arguments)
+def test_subject_exclusions_obey_recompute(tmp_path, monkeypatch, recompute):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+    pipeline = _pipeline(dataset)
+    file = tmp_path / "subject.duckdb"
+    arguments = {"formula": "a + b", "file": file, "progress": False}
+    pipeline.estimate_subject_slopes(**arguments)
     before = subject_state(file)
-    selection.select_subjects(exclude={"001": "poor signal"})
-    original = encoding_pipeline._input_fingerprint
-
-    def included_only(pipeline, subject):
-        assert subject == "002", "Excluded subjects must not be read or fingerprinted."
-        return original(pipeline, subject)
-
-    original_prepare = encoding_pipeline._prepare_subject
+    open_pipeline(dataset).select_subjects(exclude={"001": "poor signal"})
+    original = encoding_pipeline._prepare_subject
 
     def prepare_included(*args, **kwargs):
         assert kwargs["subject"] == "002"
         assert recompute == "all", "Changing exclusions must not recompute other subjects."
-        return original_prepare(*args, **kwargs)
+        return original(*args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(encoding_pipeline, "_prepare_subject", prepare_included)
-        patch.setattr(encoding_pipeline, "_input_fingerprint", included_only)
-        pipeline.encode(**arguments, recompute=recompute)
+    monkeypatch.setattr(encoding_pipeline, "_prepare_subject", prepare_included)
+    pipeline.estimate_subject_slopes(**arguments, recompute=recompute)
     expected = ["001", "002"] if recompute == "never" else ["002"]
     assert sorted(subject_state(file)) == expected
     if recompute == "never":
@@ -663,78 +454,207 @@ def test_subject_exclusions_skip_inputs_and_obey_recompute(
     with duckdb.connect(str(file), read_only=True) as connection:
         for table in SUBJECT_TABLES:
             if table_exists(connection, table):
-                subjects = [
-                    row[0]
-                    for row in connection.execute(
-                        f'SELECT DISTINCT subject_index FROM "{table}" ORDER BY subject_index'
-                    ).fetchall()
-                ]
-                assert subjects == expected, table
+                subjects = connection.execute(
+                    f'SELECT DISTINCT subject_index FROM "{table}" ORDER BY subject_index'
+                ).fetchall()
+                assert [s for (s,) in subjects] == expected, table
 
 
-def test_all_subjects_excluded_then_restored(exclusion_analysis, monkeypatch):
-    from mveeg._results.store import subject_state, table_exists
-    from mveeg.encoding._storage import SUBJECT_TABLES
-
-    selection, pipeline, arguments = exclusion_analysis
-    file = arguments["file"]
-    pipeline.encode(**arguments)
-    original = encoding_pipeline._prepare_subject
-    computed = []
-
-    def track_prepare(*args, **kwargs):
-        computed.append(kwargs["subject"])
-        return original(*args, **kwargs)
-
-    def fail_fingerprint(*args):
-        pytest.fail("Excluded subjects must not be fingerprinted.")
-
-    monkeypatch.setattr(encoding_pipeline, "_prepare_subject", track_prepare)
-    for recompute in ("never", "changed", "all"):
-        before = subject_state(file)
-        selection.select_subjects(exclude={"001": "bad", "002": "bad"})
-        with monkeypatch.context() as patch:
-            patch.setattr(encoding_pipeline, "_input_fingerprint", fail_fingerprint)
-            with pytest.warns(UserWarning, match="All subjects are excluded"):
-                assert pipeline.encode(**arguments, recompute=recompute) is None
-        assert subject_state(file) == (before if recompute == "never" else {}), recompute
-        with duckdb.connect(str(file), read_only=True) as connection:
-            for table in SUBJECT_TABLES:
-                if table_exists(connection, table):
-                    count = connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-                    assert (count > 0) == (recompute == "never"), (recompute, table)
-
-        selection.select_subjects(exclude={})
-        computed.clear()
-        pipeline.encode(**arguments, recompute="changed")
-        assert computed == ([] if recompute == "never" else ["001", "002"]), recompute
-        assert sorted(subject_state(file)) == ["001", "002"]
+# ---------------------------------------------------------------------------
+# estimate_hierarchical_slopes
 
 
-def test_all_subjects_excluded_in_new_store(exclusion_analysis, monkeypatch):
-    from mveeg._results.store import subject_state
-
-    selection, pipeline, arguments = exclusion_analysis
-    selection.select_subjects(exclude={"001": "bad", "002": "bad"})
-
-    def fail_fingerprint(*args):
-        pytest.fail("Excluded subjects must not be fingerprinted.")
-
-    monkeypatch.setattr(encoding_pipeline, "_input_fingerprint", fail_fingerprint)
-    with pytest.warns(UserWarning, match="All subjects are excluded"):
-        assert pipeline.encode(**arguments) is None
-    assert subject_state(arguments["file"]) == {}
-
-
-def test_invalid_subject_selection_does_not_change_results(exclusion_analysis):
-    from mveeg._results.store import subject_state
-
-    selection, pipeline, arguments = exclusion_analysis
-    pipeline.encode(**arguments)
-    before = subject_state(arguments["file"])
-    (selection.root / "subject_selection.tsv").write_text(
-        "subject_index\treason\n999\tunknown\n", encoding="utf-8"
+def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
+    file = tmp_path / "hierarchical.duckdb"
+    pipeline = _pipeline(dataset)
+    pipeline.estimate_hierarchical_slopes(
+        formula="a + b + (a + b | subject) + (1 | condition)",
+        prior={"random_correlation": lkj(2)},
+        bf_tests=["population", "random", "individual", "random_correlation"],
+        file=file,
+        seed=5,
+        progress=False,
     )
-    with pytest.warns(UserWarning, match="not in the dataset"):
-        pipeline.encode(**arguments)
-    assert subject_state(arguments["file"]) == before
+    expected = {
+        "patterns_population",
+        "patterns_subjects",
+        "deviations_subjects",
+        "sizes_population",
+        "consistency_population",
+        "similarity_population",
+        "bayes_factors_population",
+        "noise_scales_subjects",
+        "diagnostics_population",
+    }
+    assert _tables(file) == expected | SUPPORT_TABLES
+    for table in expected:
+        assert _columns(file, table) == RESULT_COLUMNS[table], table
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute(
+            "SELECT subject_index, status FROM subjects ORDER BY subject_index"
+        ).fetchall() == [("001", "complete"), ("002", "complete"), ("003", "complete")]
+        tests = connection.execute(
+            "SELECT test, component, component_b FROM bayes_factors_population "
+            "WHERE time = 25 ORDER BY test, component"
+        ).fetchall()
+        assert tests == [
+            ("individual", "a", None),
+            ("individual", "b", None),
+            ("population", "a", None),
+            ("population", "b", None),
+            ("random", "a", None),
+            ("random", "b", None),
+            ("random_correlation", "a", "b"),
+        ]
+        population = connection.execute(
+            "SELECT MIN(log_bf) FROM bayes_factors_population WHERE test = 'population'"
+        ).fetchone()[0]
+        assert population > 5
+        assert connection.execute(
+            "SELECT measure FROM similarity_population WHERE time = 25 ORDER BY measure"
+        ).fetchall() == [("population",), ("random_correlation",), ("within_person",)]
+        assert connection.execute(
+            "SELECT DISTINCT class, predictor FROM sizes_population ORDER BY ALL"
+        ).fetchall() == [
+            ("condition", "condition"),
+            ("condition", "subject:condition"),
+            ("individual", "a"),
+            ("individual", "b"),
+            ("population", "a"),
+            ("population", "b"),
+            ("random", "a"),
+            ("random", "b"),
+        ]
+        # A person's whole pattern is at least as large as either part, in every draw.
+        sizes = connection.execute(
+            "SELECT time, predictor, class, mean FROM sizes_population "
+            "WHERE class IN ('population', 'random', 'individual')"
+        ).df()
+        wide = sizes.pivot_table(index=["time", "predictor"], columns="class", values="mean")
+        assert (wide["individual"] >= wide[["population", "random"]].max(axis=1)).all()
+        noise = connection.execute(
+            "SELECT time, EXP(AVG(LN(scale))) FROM noise_scales_subjects GROUP BY time"
+        ).fetchall()
+        assert all(value == pytest.approx(1.0) for _, value in noise)
+        assert connection.execute(
+            "SELECT class, eta FROM priors WHERE distribution = 'lkj'"
+        ).fetchall() == [("random_correlation", 2.0)]
+        assert connection.execute("SELECT COUNT(*) FROM trials").fetchone()[0] == 3 * 36
+        pop = connection.execute(
+            "SELECT mean FROM patterns_population WHERE predictor='a' AND channel='Fz' "
+            "AND time = 25"
+        ).fetchone()[0]
+        assert pop == pytest.approx(6.0, abs=1.5)
+
+
+def test_hierarchical_population_only_and_independent_deviations(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+    pipeline = _pipeline(dataset)
+    file = tmp_path / "population.duckdb"
+    pipeline.estimate_hierarchical_slopes(
+        formula="a + b", bf_tests=["population"], bf_method="bridge", file=file, progress=False
+    )
+    tables = _tables(file)
+    assert "deviations_subjects" not in tables and "consistency_population" not in tables
+    file = tmp_path / "independent.duckdb"
+    pipeline.estimate_hierarchical_slopes(
+        formula="a + b + (a || subject)", bf_tests=["random"], file=file, progress=False
+    )
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute(
+            "SELECT DISTINCT measure FROM similarity_population"
+        ).fetchall() == [("population",)]
+        assert connection.execute(
+            "SELECT DISTINCT component FROM bayes_factors_population"
+        ).fetchall() == [("a",)]
+        assert connection.execute(
+            "SELECT DISTINCT component FROM consistency_population"
+        ).fetchall() == [("a",)]
+
+
+def test_hierarchical_slopes_validate_arguments(tmp_path):
+    pipeline = _pipeline(_build_dataset(tmp_path / "dataset", ["001"]))
+    file = tmp_path / "x.duckdb"
+    cases = [
+        ({"recompute": "never"}, "no per-subject results"),
+        ({"bf_tests": ["random"]}, "need subject deviations"),
+        ({"formula": "a + b + (a + b || subject)", "bf_tests": ["random_correlation"]}, "'||'"),
+        ({"formula": "a + b + (a | subject)", "bf_tests": ["random_correlation"]}, "at least two"),
+        ({"bf_tests": ["component"]}, "no bf_tests"),
+        ({"prior": {"random_correlation": lkj()}}, "no prior class"),
+    ]
+    for arguments, message in cases:
+        with pytest.raises(ValueError, match=message):
+            pipeline.estimate_hierarchical_slopes(
+                **{"formula": "a + b", "file": file, "progress": False, **arguments}
+            )
+
+
+def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+    pipeline = _pipeline(dataset)
+    file = tmp_path / "hierarchical.duckdb"
+    arguments = {"formula": "a + b + (a | subject)", "file": file, "progress": False}
+    pipeline.estimate_hierarchical_slopes(**arguments)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        seed = connection.execute("SELECT seed FROM analysis").fetchone()
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("unchanged data must reuse the fit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(encoding_pipeline, "_prepare_subject", no_load)
+        pipeline.estimate_hierarchical_slopes(**arguments)
+
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
+
+    _build_dataset(dataset, ["003"], reused=["001", "002"])
+    pipeline.estimate_hierarchical_slopes(**arguments)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        assert connection.execute("SELECT seed FROM analysis").fetchone() == seed
+        assert (
+            connection.execute(
+                "SELECT COUNT(DISTINCT subject_index) FROM patterns_subjects"
+            ).fetchone()[0]
+            == 3
+        )
+
+    open_pipeline(dataset).select_subjects(exclude={"003": "poor signal"})
+    pipeline.estimate_hierarchical_slopes(**arguments)
+    assert sorted(subject_state(file)) == ["001", "002"]
+
+
+def test_hierarchical_failure_writes_nothing(tmp_path, monkeypatch):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+    pipeline = _pipeline(dataset)
+    file = tmp_path / "hierarchical.duckdb"
+    with pytest.raises(RuntimeError, match="preparation failed for subject 001"):
+        pipeline.estimate_hierarchical_slopes(formula="a + missing", file=file, progress=False)
+    assert not file.exists()
+
+    def fail(*args, **kwargs):
+        raise ValueError("synthetic model failure")
+
+    monkeypatch.setattr(encoding_pipeline, "fit_bin", fail)
+    with pytest.raises(ValueError, match="synthetic model failure"):
+        pipeline.estimate_hierarchical_slopes(formula="a + b", file=file, progress=False)
+    assert not file.exists()
+
+
+def test_hierarchical_condition_codes_must_match_between_subjects(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
+    pipeline = init_pipeline(dataset)
+    pipeline.transform_metadata(
+        a=lambda f: (
+            f["condition"].isin(["A", "AB"]).astype(float)
+            * (1 + (f["subject_index"].astype(str) == "002"))
+        ),
+        b=lambda f: f["condition"].isin(["B", "AB"]).astype(float),
+    )
+    pipeline.prepare_epochs(crop=None)
+    with pytest.raises(RuntimeError, match="every subject needs the same codes"):
+        pipeline.estimate_hierarchical_slopes(
+            formula="a + b + (1 | condition)", file=tmp_path / "x.duckdb", progress=False
+        )

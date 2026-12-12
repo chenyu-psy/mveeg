@@ -1,4 +1,4 @@
-"""Researcher-facing encoding configuration and subject orchestration."""
+"""Researcher-facing encoding configuration and Bayesian slope orchestration."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
+from tqdm.auto import tqdm
 
 from .._analysis.epochs import average_time_bins, build_time_bins, channels_to_drop
 from .._analysis.jobs import resolve_n_jobs
@@ -30,23 +32,39 @@ from .._results.store import (
     update_analysis_fingerprint,
 )
 from .._values import is_value_list, value_list
-from ._analysis import SubjectEncoding, encode_subject
+from ._engine import SAMPLER
 from ._prepare import (
     DEFAULT_DROP_TYPES,
-    normalize_condition_weights,
+    Formula,
+    _ordered_unique,
+    build_design,
+    check_component_identifiability,
+    design_diagnostics,
+    parse_formula,
     select_trials,
-    validate_groups,
+)
+from ._priors import LKJ, LogNormal, resolve_priors
+from ._slopes import (
+    _BF_DRAWS,
+    _SUMMARY_DRAWS,
+    FitSettings,
+    bin_seed,
+    design_transform,
+    fit_bin,
+    subject_statistics,
 )
 from ._storage import (
+    RESULT_COLUMNS,
     SUBJECT_TABLES,
     completed_subjects,
-    initialize_store,
+    initialize_subject_store,
     mark_failed,
     mark_pending,
+    priors_table,
     read_analysis,
-    referenced_components,
     result_path,
     subject_state,
+    write_hierarchical,
     write_subject,
 )
 
@@ -69,12 +87,6 @@ class EncodingPipeline:
             "drop_channel_types": list(DEFAULT_DROP_TYPES),
             "drop_channels": [],
         }
-        self._model = {
-            "penalty": {"component": 0.0, "condition": 0.1},
-            "method": "orthogonal",
-            "weights": None,
-        }
-        self._cv = {"folds": 5, "seed": None}
 
     def transform_metadata(
         self,
@@ -149,163 +161,67 @@ class EncodingPipeline:
         }
         return self
 
-    def setup_model(
-        self,
-        *,
-        penalty: Mapping[str, float] | None = None,
-        method: str = "orthogonal",
-        weights: Mapping[str, float] | None = None,
-    ) -> EncodingPipeline:
-        """Choose the orthogonal condition decomposition (default) or ridge.
-
-        Use the default orthogonal method when every training condition has one
-        fixed code per component. Use ``method="ridge"`` when a component varies
-        from trial to trial within a condition, such as a per-trial covariate.
-
-        Omitted penalty keys keep their method's defaults: component 1.0 for
-        ridge and 0.0 for orthogonal, condition 0.1 for both. The component
-        penalty may be 0 (unpenalized); the condition penalty must be
-        positive. Orthogonal mode requires condition-constant, identifiable
-        theoretical codes. Its weights define the condition population, with
-        equal weights by default. Its penalties apply to a weighted mean loss,
-        unlike ridge's trial-level sum loss, so their numerical scales are not
-        interchangeable.
-        """
-
-        if method not in {"ridge", "orthogonal"}:
-            raise ValueError("method must be 'ridge' or 'orthogonal'.")
-        if method == "ridge" and weights is not None:
-            raise ValueError("Condition weights apply only to method='orthogonal'.")
-        # Orthogonal theory patterns are identified without a penalty, and on
-        # its mean-scale loss a component penalty of 1 already removes most of
-        # the amplitude of 0/1 codes, so that method defaults to no shrinkage.
-        values = {"component": 0.0 if method == "orthogonal" else 1.0, "condition": 0.1}
-        supplied = {} if penalty is None else dict(penalty)
-        unknown = sorted(set(supplied).difference(values))
-        if unknown:
-            raise ValueError(f"penalty accepts only 'component' and 'condition'; got {unknown}.")
-        values.update(supplied)
-        try:
-            values = {name: float(value) for name, value in values.items()}
-        except (TypeError, ValueError) as error:
-            raise TypeError("penalty values must be numeric.") from error
-        if not all(np.isfinite(value) for value in values.values()):
-            raise ValueError("penalties must be finite.")
-        if values["component"] < 0 or values["condition"] <= 0:
-            raise ValueError("component penalty must be >= 0 and condition penalty must be > 0.")
-        self._model = {"penalty": values}
-        if method == "orthogonal":
-            self._model.update(method=method, weights=None if weights is None else dict(weights))
-        return self
-
-    def setup_cv(
-        self,
-        *,
-        folds: int = 5,
-        seed: int | None = None,
-    ) -> EncodingPipeline:
-        """Configure one stratified K-fold partition for held-out expression."""
-
-        if not isinstance(folds, (int, np.integer)) or int(folds) < 2:
-            raise ValueError("folds must be an integer of at least 2.")
-        if seed is not None and (not isinstance(seed, (int, np.integer)) or int(seed) < 0):
-            raise ValueError("seed must be a non-negative integer or None.")
-        self._cv = {"folds": int(folds), "seed": None if seed is None else int(seed)}
-        return self
-
-    def encode(
+    def estimate_subject_slopes(
         self,
         *,
         formula: str,
-        target: str,
-        conditions: Mapping[str, Sequence[object]],
-        expression: Mapping[str, Sequence[object]] | None = None,
-        generalization: bool = False,
+        prior: Mapping[str, object] | None = None,
+        bf_tests: Sequence[str] | None = None,
+        bf_method: str = "draws",
         file: str | Path,
         recompute: str = "never",
+        seed: int | None = None,
         n_jobs: int = 1,
         progress: bool = True,
     ) -> None:
-        """Fit encoding and write the documented DuckDB result tables.
+        """Fit the Bayesian slope model to each subject alone and save per-subject results.
 
-        Components whose condition design contains code 0 also get referenced
-        expression: for each fold and time, the mean held-out expression of
-        code-0 trials is subtracted, so 0 means "same as code-0 trials". Raw
-        expression and condition differences are unchanged.
+        Each subject and time bin is fitted separately (no pooling), with the
+        same model and formula grammar as ``estimate_hierarchical_slopes()``
+        but without ``(... | subject)``; ``(1 | column)`` is optional. Prior
+        classes are ``"component"`` (slope pattern sizes) and ``"condition"``.
+        ``bf_tests=["component"]`` adds, per subject, component and bin, the
+        log BF of the model with versus without that component ("does this
+        person show the pattern"). Results are per subject only: population
+        conclusions come from ``estimate_hierarchical_slopes()``.
 
-        With ``generalization=True``, each fold model fitted at one time bin
-        also scores its held-out trials at every other time bin. Condition
-        means are written to ``generalization`` and, for referenced
-        components, ``referenced_generalization``.
+        Subjects are saved one at a time. ``recompute`` is ``"never"`` (reuse
+        complete subjects), ``"changed"`` (also refit subjects whose input
+        changed) or ``"all"``. ``n_jobs`` fits subjects in parallel.
         """
 
         self._refresh_dataset()
-        if not isinstance(formula, str) or formula.strip() == "":
-            raise ValueError("formula must be a non-empty RHS component formula.")
-        if not isinstance(target, str) or target.strip() == "":
-            raise ValueError("target must be a non-empty post-transform metadata column.")
+        parsed = parse_formula(formula, hierarchical=False)
         if recompute not in {"never", "changed", "all"}:
             raise ValueError("recompute must be 'never', 'changed', or 'all'.")
-        if not isinstance(generalization, bool):
-            raise TypeError("generalization must be True or False.")
+        classes = {"component": LogNormal}
+        if parsed.condition is not None:
+            classes["condition"] = LogNormal
+        priors = resolve_priors(prior, classes=classes, function="estimate_subject_slopes")
+        tests = _validate_bf_tests(bf_tests, {"component"}, "estimate_subject_slopes")
+        _validate_bf_method(bf_method)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
-        condition_map, expression_map = validate_groups(conditions, expression)
-        model = dict(self._model)
-        if model.get("method") == "orthogonal":
-            model["weights"] = normalize_condition_weights(condition_map, model["weights"])
         path = result_path(file)
-        existing = read_analysis(path)
-        seed = self._cv["seed"]
-        if seed is None:
-            seed = int(existing["seed"]) if existing is not None else secrets.randbelow(2**63 - 1)
-        package_version = _version()
-        config = {
-            "mveeg_version": package_version,
-            "dataset": {"root": str(self.dataset), "task": self.task, "stage": self.stage},
-            "metadata_variables": list(self._metadata_variables),
-            "trial_selection": self._trial_selection,
-            "epoch_preparation": self._epoch_preparation,
-            "model": model,
-            "cv": {**self._cv, "seed": seed},
-            "formula": formula,
-            "target": target,
-            "conditions": condition_map,
-            "expression": expression_map,
-            "generalization": generalization,
-        }
-        # Recorded for every analysis: result files written before automatic
-        # references lack the referenced tables and must be recomputed.
-        config["expression_reference"] = {
-            "version": 2,
-            "rule": "condition_constant_components_with_code_zero",
-            "weighting": "equal_eligible_code_zero_trials",
-            "auxiliary": "never_trained_code_zero_trials_under_each_fold_model",
-        }
+        existing = read_analysis(path, recompute=recompute)
+        seed = _resolve_seed(seed, existing)
+        config = self._slope_config("subject_slopes", parsed, priors, tests, bf_method, seed)
         analysis_fingerprint = settings_fingerprint(config)
-        if (
-            existing is not None
-            and existing["fingerprint"] != analysis_fingerprint
-            and settings_fingerprint(existing["config"]) == analysis_fingerprint
-        ):
-            # Same settings, written by another mveeg version or dataset location.
-            update_analysis_fingerprint(path, analysis_fingerprint)
-            existing["fingerprint"] = analysis_fingerprint
-        reset = False
-        if existing is not None and existing["fingerprint"] != analysis_fingerprint:
-            if recompute != "all":
-                raise ValueError(
-                    "Existing result file uses incompatible analysis settings; "
-                    "use another file or recompute='all'."
-                )
-            reset = True
-        initialize_store(
+        existing = _sync_fingerprint(path, existing, analysis_fingerprint)
+        reset = existing is not None and existing["fingerprint"] != analysis_fingerprint
+        if reset and recompute != "all":
+            raise ValueError(
+                "Existing result file uses incompatible analysis settings; "
+                "use another file or recompute='all'."
+            )
+        initialize_subject_store(
             path,
-            mveeg_version=package_version,
+            mveeg_version=config["mveeg_version"],
             seed=seed,
             config=config,
             fingerprint=analysis_fingerprint,
+            priors=priors_table(priors),
             reset=reset,
         )
 
@@ -314,15 +230,13 @@ class EncodingPipeline:
             for subject in self._excluded_subjects:
                 if subject in saved:
                     delete_subject(path, subject, subject_tables=SUBJECT_TABLES)
-        included_subjects = [
-            subject for subject in self.subject_indices if subject not in self._excluded_subjects
-        ]
-        if not included_subjects:
+        included = [s for s in self.subject_indices if s not in self._excluded_subjects]
+        if not included:
             warnings.warn("All subjects are excluded; no subjects to analyze.", stacklevel=2)
             return None
-        fingerprints = {subject: _input_fingerprint(self, subject) for subject in included_subjects}
+        fingerprints = {subject: _input_fingerprint(self, subject) for subject in included}
         subjects = []
-        for subject in included_subjects:
+        for subject in included:
             status, previous = saved.get(subject, ("missing", None))
             changed = previous != fingerprints[subject]
             if recompute == "all" or status != "complete" or (recompute == "changed" and changed):
@@ -334,79 +248,236 @@ class EncodingPipeline:
                     stacklevel=2,
                 )
 
-        def prepare(subject: str):
-            return _prepare_subject(
-                self,
-                subject=subject,
-                target=target,
-                conditions=condition_map,
-                expression=expression_map,
-            )
-
-        def fit(subject: str, prepared):
-            return encode_subject(
-                subject=subject,
-                data=prepared["data"],
-                metadata=prepared["metadata"],
-                training_labels=prepared["training_labels"],
-                expression_labels=prepared["expression_labels"],
-                trial_ids=prepared["trials"]["epoch_index"].to_numpy(dtype=int),
-                times=prepared["time_bins"]["time"].to_numpy(dtype=int),
-                condition_order=list(condition_map),
-                formula=formula,
-                penalty=self._model["penalty"],
-                method=model.get("method", "ridge"),
-                weights=model.get("weights"),
-                folds=self._cv["folds"],
-                seed=seed,
-                n_jobs=n_jobs,
-                progress=progress,
-                generalization=generalization,
-            )
-
-        expected_references = referenced_components(path)
-        for subject in subjects:
-            mark_pending(path, subject, fingerprints[subject])
-            phase = "preparation"
-            try:
-                prepared = prepare(subject)
-                require_matching_trial_types(path, prepared["trials"])
-                phase = "model fitting"
-                encoded = fit(subject, prepared)
-                references = encoded.tables.get("expression_references")
-                referenced = [] if references is None else sorted(set(references["component"]))
-                if expected_references is None:
-                    expected_references = referenced
-                elif referenced != expected_references:
-                    raise ValueError(
-                        f"zero-code references differ between subjects: this subject "
-                        f"references {referenced}, earlier subjects reference "
-                        f"{expected_references}. Every subject needs the same condition "
-                        "codes; check transform_metadata() for this subject."
+        settings = FitSettings(
+            level="subject",
+            components=parsed.components,
+            random=(),
+            correlated=False,
+            condition=parsed.condition,
+            priors=priors,
+            bf_tests=tests,
+            bf_method=bf_method,
+        )
+        results = Parallel(n_jobs=n_jobs, return_as="generator")(
+            delayed(_subject_job)(self, subject, parsed, settings, seed) for subject in subjects
+        )
+        bar = tqdm(total=len(subjects), desc="Subject slopes", disable=not progress)
+        try:
+            for subject, outcome in zip(subjects, results, strict=True):
+                phase = outcome.get("phase", "result persistence")
+                try:
+                    if "error" in outcome:
+                        raise outcome["error"]
+                    phase = "preparation"
+                    require_matching_trial_types(path, outcome["trials"])
+                    phase = "result persistence"
+                    mark_pending(path, subject, fingerprints[subject])
+                    write_subject(
+                        path,
+                        subject=subject,
+                        fingerprint=fingerprints[subject],
+                        trials=outcome["trials"],
+                        tables=outcome["tables"],
+                        predictors=outcome["predictors"],
+                        channels=outcome["channels"],
+                        time_bins=outcome["time_bins"],
                     )
-                phase = "result persistence"
-                _name_coefficient_channels(encoded, prepared["channels"])
-                write_subject(
-                    path,
-                    subject=subject,
-                    fingerprint=fingerprints[subject],
-                    trials=prepared["trials"],
-                    tables=encoded.tables,
-                    predictors=encoded.predictors,
-                    channels=prepared["channels"],
-                    time_bins=prepared["time_bins"],
-                )
-            except Exception as error:
-                mark_failed(path, subject, fingerprints[subject], str(error))
-                raise RuntimeError(
-                    f"Encoding {phase} failed for subject {subject}: {error}"
-                ) from error
+                except Exception as error:
+                    mark_failed(path, subject, fingerprints[subject], str(error))
+                    raise RuntimeError(
+                        f"Subject slopes {phase} failed for subject {subject}: {error}"
+                    ) from error
+                bar.update()
+        finally:
+            bar.close()
 
         if completed_subjects(path) == 0:
             raise RuntimeError(
-                f"No subject completed encoding; inspect the subjects table in {path}."
+                f"No subject completed the slope fit; inspect the subjects table in {path}."
             )
         return None
+
+    def estimate_hierarchical_slopes(
+        self,
+        *,
+        formula: str,
+        prior: Mapping[str, object] | None = None,
+        bf_tests: Sequence[str] | None = None,
+        bf_method: str = "draws",
+        file: str | Path,
+        recompute: str = "changed",
+        seed: int | None = None,
+        n_jobs: int = 1,
+        progress: bool = True,
+    ) -> None:
+        """Fit the hierarchical Bayesian slope model to all subjects and save the result.
+
+        The formula carries the hierarchy: ``(terms | subject)`` adds
+        correlated subject deviations, ``(terms || subject)`` independent
+        ones, and no subject term fits population patterns only.
+        ``(1 | column)`` adds condition patterns orthogonal to the theory.
+        Prior classes are ``"population"``, ``"random"``, ``"condition"``
+        (``lognormal``) and ``"random_correlation"`` (``lkj``). ``bf_tests``
+        chooses from ``"population"``, ``"random"``, ``"individual"`` and
+        ``"random_correlation"``; ``bf_method`` is ``"draws"`` (from the full
+        model's posterior) or ``"bridge"`` (fit each reduced model).
+
+        The fit is one unit written in one transaction. ``recompute="changed"``
+        reuses an existing result with the same settings and data and refits
+        when the subject set or any subject's data changed; ``"all"`` always
+        refits. ``n_jobs`` fits time bins in parallel.
+        """
+
+        self._refresh_dataset()
+        if recompute == "never":
+            raise ValueError(
+                "recompute='never' is not available for estimate_hierarchical_slopes(): "
+                "all subjects are pooled into one fit, so there are no per-subject results "
+                "to keep. Use 'changed' (reuse the result unless the data changed) or 'all'."
+            )
+        if recompute not in {"changed", "all"}:
+            raise ValueError("recompute must be 'changed' or 'all'.")
+        parsed = parse_formula(formula, hierarchical=True)
+        correlated = parsed.correlated and len(parsed.random) > 1
+        classes = {"population": LogNormal}
+        if parsed.random:
+            classes["random"] = LogNormal
+        if parsed.condition is not None:
+            classes["condition"] = LogNormal
+        if correlated:
+            classes["random_correlation"] = LKJ
+        priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
+        tests = _validate_bf_tests(
+            bf_tests,
+            {"population", "random", "individual", "random_correlation"},
+            "estimate_hierarchical_slopes",
+        )
+        if {"random", "individual"} & set(tests) and not parsed.random:
+            raise ValueError(
+                "bf_tests 'random' and 'individual' need subject deviations; add a "
+                "(... | subject) term to the formula."
+            )
+        if "random_correlation" in tests and not correlated:
+            raise ValueError(
+                "bf_tests 'random_correlation' needs correlated subject deviations of at "
+                "least two components: write them as (a + b | subject), not '||'."
+            )
+        _validate_bf_method(bf_method)
+        n_jobs = resolve_n_jobs(n_jobs)
+        progress = bool(progress)
+
+        path = result_path(file)
+        existing = read_analysis(path, recompute=recompute)
+        seed = _resolve_seed(seed, existing)
+        config = self._slope_config("hierarchical_slopes", parsed, priors, tests, bf_method, seed)
+        analysis_fingerprint = settings_fingerprint(config)
+        existing = _sync_fingerprint(path, existing, analysis_fingerprint)
+        if (
+            existing is not None
+            and existing["fingerprint"] != analysis_fingerprint
+            and recompute != "all"
+        ):
+            raise ValueError(
+                "Existing result file uses incompatible analysis settings; "
+                "use another file or recompute='all'."
+            )
+
+        included = [s for s in self.subject_indices if s not in self._excluded_subjects]
+        if not included:
+            warnings.warn("All subjects are excluded; no subjects to analyze.", stacklevel=2)
+            return None
+        fingerprints = {subject: _input_fingerprint(self, subject) for subject in included}
+        if recompute == "changed" and existing is not None:
+            saved = {
+                s: fp for s, (status, fp) in subject_state(path).items() if status == "complete"
+            }
+            if saved == fingerprints:
+                return None
+
+        stats, scale, conditions, channels, time_bins, trials = _pool_subjects(
+            self, included, formula, parsed, progress
+        )
+
+        settings = FitSettings(
+            level="hierarchical",
+            components=parsed.components,
+            random=parsed.random,
+            correlated=correlated,
+            condition=parsed.condition,
+            priors=priors,
+            bf_tests=tests,
+            bf_method=bf_method,
+        )
+        K = len(parsed.components)
+        transforms = [design_transform(K, scale, conditions, s.conditions) for s in stats]
+        A = np.stack([T.T @ s.A @ T for T, s in zip(transforms, stats, strict=True)])
+        n = np.array([s.n for s in stats])
+        times = time_bins["time"].to_numpy(dtype=int)
+
+        def bin_inputs(t):
+            B = np.stack([T.T @ s.B[t] for T, s in zip(transforms, stats, strict=True)])
+            C = np.stack([s.C[t] for s in stats])
+            return B, C
+
+        jobs = (
+            delayed(fit_bin)(
+                A, *bin_inputs(t), n, settings=settings, scale=scale, seed=bin_seed(seed, times[t])
+            )
+            for t in range(len(times))
+        )
+        rows = list(
+            tqdm(
+                Parallel(n_jobs=n_jobs, return_as="generator")(jobs),
+                total=len(times),
+                desc="Hierarchical slopes",
+                disable=not progress,
+            )
+        )
+        tables = _hierarchical_tables(rows, times, included, channels)
+        write_hierarchical(
+            path,
+            mveeg_version=config["mveeg_version"],
+            seed=seed,
+            config=config,
+            fingerprint=analysis_fingerprint,
+            subjects=fingerprints,
+            support={
+                "trials": trials,
+                "predictors": _predictors(parsed),
+                "channels": channels,
+                "time_bins": time_bins,
+                "priors": priors_table(priors),
+            },
+            tables=tables,
+        )
+        return None
+
+    def _slope_config(self, analysis, parsed, priors, tests, bf_method, seed) -> dict:
+        return {
+            "mveeg_version": _version(),
+            "analysis": analysis,
+            "dataset": {"root": str(self.dataset), "task": self.task, "stage": self.stage},
+            "metadata_variables": list(self._metadata_variables),
+            "trial_selection": self._trial_selection,
+            "epoch_preparation": self._epoch_preparation,
+            "formula": parsed.text,
+            "prior": {
+                name: {"distribution": p.distribution, **p.settings()} for name, p in priors.items()
+            },
+            "prior_units": "µV per code SD",
+            "bf_tests": list(tests),
+            "bf_method": bf_method,
+            "sampler": {
+                **SAMPLER,
+                "walkers": "max(4 x parameters, 24)",
+                "warm_up": "first half of the steps",
+                "bf_draws": _BF_DRAWS,
+                "summary_draws": _SUMMARY_DRAWS,
+                "optimizer_starts": 3,
+            },
+            "interval": 0.95,
+            "seed": seed,
+        }
 
     @property
     def subject_indices(self) -> tuple[str, ...]:
@@ -430,28 +501,220 @@ def init_pipeline(dataset: str | Path) -> EncodingPipeline:
     return EncodingPipeline(dataset)
 
 
-def _prepare_subject(
-    pipeline: EncodingPipeline,
-    *,
-    subject: str,
-    target: str,
-    conditions: dict[str, list[object]],
-    expression: dict[str, list[object]],
-) -> dict[str, object]:
-    epochs, metadata = load_subject_epochs_and_metadata(
-        pipeline.dataset,
-        subject,
-        preload=True,
+def _validate_bf_tests(bf_tests, allowed: set[str], function: str) -> tuple[str, ...]:
+    if bf_tests is None:
+        return ()
+    if isinstance(bf_tests, str) or not is_value_list(bf_tests):
+        raise TypeError(f"bf_tests must be None or a list of test names from {sorted(allowed)}.")
+    tests = tuple(dict.fromkeys(bf_tests))
+    unknown = [test for test in tests if test not in allowed]
+    if unknown:
+        raise ValueError(f"{function}() has no bf_tests {unknown}; choose from {sorted(allowed)}.")
+    return tests
+
+
+def _validate_bf_method(bf_method: str) -> None:
+    if bf_method not in {"draws", "bridge"}:
+        raise ValueError("bf_method must be 'draws' or 'bridge'.")
+
+
+def _resolve_seed(seed, existing) -> int:
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
+            raise ValueError("seed must be a non-negative integer or None.")
+        return int(seed)
+    if existing is not None and existing.get("seed") is not None:
+        return int(existing["seed"])
+    return secrets.randbelow(2**63 - 1)
+
+
+def _sync_fingerprint(path: Path, existing, analysis_fingerprint: str):
+    """Accept files with the same settings written by another version or location."""
+    if (
+        existing is not None
+        and existing["fingerprint"] is not None
+        and existing["fingerprint"] != analysis_fingerprint
+        and settings_fingerprint(existing["config"]) == analysis_fingerprint
+    ):
+        update_analysis_fingerprint(path, analysis_fingerprint)
+        existing["fingerprint"] = analysis_fingerprint
+    return existing
+
+
+def _predictors(parsed: Formula) -> pd.DataFrame:
+    rows = [{"predictor": name, "role": "component"} for name in parsed.components]
+    if parsed.condition is not None:
+        rows.append({"predictor": parsed.condition, "role": "condition"})
+    return pd.DataFrame(rows, columns=["predictor", "role"])
+
+
+def _check_condition_space(conditions: dict, K: int, column: str | None) -> None:
+    if column is not None and len(conditions) <= K + 1:
+        raise ValueError(
+            f"The condition term (1 | {column}) leaves no condition patterns: "
+            f"{len(conditions)} conditions are fully explained by {K} components plus the "
+            "intercept. Remove the condition term."
+        )
+
+
+def _subject_job(pipeline, subject: str, formula: Formula, settings, seed: int) -> dict:
+    """Prepare and fit one subject; errors are returned with the failing phase."""
+
+    phase = "preparation"
+    try:
+        prepared = _prepare_subject(pipeline, subject=subject)
+        metadata = prepared["metadata"]
+        parsed = parse_formula(
+            formula.text, hierarchical=False, allowed_predictors=set(metadata.columns)
+        )
+        design = build_design(metadata, parsed, context=f"the trials of subject {subject}")
+        K = len(parsed.components)
+        _check_condition_space(design.conditions, K, parsed.condition)
+        diagnostics = design_diagnostics(subject, design, metadata, parsed)
+        phase = "model fitting"
+        stats = subject_statistics(prepared["data"], design.codes, design.labels, design.conditions)
+        scale = np.sqrt(stats.code_ms)
+        T = design_transform(K, scale, design.conditions, list(design.conditions))
+        A = (T.T @ stats.A @ T)[None]
+        times = prepared["time_bins"]["time"].to_numpy(dtype=int)
+        rows = [
+            fit_bin(
+                A,
+                (T.T @ stats.B[t])[None],
+                stats.C[t][None],
+                np.array([stats.n]),
+                settings=settings,
+                scale=scale,
+                seed=bin_seed(seed, subject, times[t]),
+            )
+            for t in range(len(times))
+        ]
+        channels = prepared["channels"]["channel"].tolist()
+        tables = {
+            "patterns_subjects": _frame(rows, "patterns_subjects", times, [subject], channels),
+            "sizes_subjects": _frame(rows, "sizes", times, [subject], subject=subject),
+            "diagnostics_subjects": _frame(rows, "diagnostics", times, [subject], subject=subject),
+            "design_diagnostics": diagnostics.astype({"predictor": "string"}),
+        }
+        if settings.bf_tests:
+            bf = _frame(rows, "bayes_factors", times, [subject], subject=subject)
+            tables["bayes_factors_subjects"] = bf.drop(columns="component_b")
+        return {
+            "trials": prepared["trials"],
+            "tables": {name: tables[name][list(RESULT_COLUMNS[name])] for name in tables},
+            "predictors": _predictors(parsed),
+            "channels": prepared["channels"],
+            "time_bins": prepared["time_bins"],
+        }
+    except Exception as error:  # reported by the caller with the subject and phase
+        return {"error": error, "phase": phase}
+
+
+def _frame(rows, key, times, subjects, channels=None, *, subject=None) -> pd.DataFrame:
+    """Concatenate one table's rows over bins, adding time and naming subjects/channels."""
+
+    records = []
+    for t, bin_rows in zip(times, rows, strict=True):
+        for row in bin_rows.get(key, []):
+            record = {"time": int(t), **row}
+            if "subject" in record:
+                record["subject_index"] = subjects[record.pop("subject")]
+            elif subject is not None:
+                record["subject_index"] = subject
+            if channels is not None and "channel" in record:
+                record["channel"] = channels[record["channel"]]
+            records.append(record)
+    frame = pd.DataFrame.from_records(records)
+    if "component_b" in frame:
+        frame["component_b"] = frame["component_b"].astype("string")
+    return frame
+
+
+def _hierarchical_tables(rows, times, subjects, channels: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    names = channels["channel"].tolist()
+    sources = {
+        "patterns_population": "patterns_population",
+        "patterns_subjects": "patterns_subjects",
+        "deviations_subjects": "deviations_subjects",
+        "sizes_population": "sizes",
+        "consistency_population": "consistency",
+        "similarity_population": "similarity",
+        "bayes_factors_population": "bayes_factors",
+        "noise_scales_subjects": "noise_scales",
+        "diagnostics_population": "diagnostics",
+    }
+    tables = {}
+    for name, key in sources.items():
+        frame = _frame(rows, key, times, subjects, names)
+        if len(frame):
+            tables[name] = frame[list(RESULT_COLUMNS[name])]
+    return tables
+
+
+def _pool_subjects(pipeline, subjects, formula: str, parsed: Formula, progress: bool):
+    """Load every subject into sufficient statistics on a common channel order."""
+
+    stats, trials, codes = [], [], []
+    channels = time_bins = None
+    conditions: dict[object, tuple[float, ...]] = {}
+    owner: dict[object, str] = {}
+    for subject in tqdm(subjects, desc="Loading subjects", disable=not progress):
+        try:
+            prepared = _prepare_subject(pipeline, subject=subject)
+            metadata = prepared["metadata"]
+            subject_formula = parse_formula(
+                formula, hierarchical=True, allowed_predictors=set(metadata.columns)
+            )
+            design = build_design(
+                metadata, subject_formula, context=f"the trials of subject {subject}", check=False
+            )
+            names = prepared["channels"]["channel"].tolist()
+            if channels is None:
+                channels, time_bins = prepared["channels"], prepared["time_bins"]
+            else:
+                if sorted(names) != sorted(channels["channel"]):
+                    raise ValueError(
+                        "channels differ from the first subject's channels "
+                        f"{channels['channel'].tolist()}: {names}."
+                    )
+                if not prepared["time_bins"].equals(time_bins):
+                    raise ValueError("time bins differ from the first subject's time bins.")
+            order = [names.index(name) for name in channels["channel"]]
+            for value, code in design.conditions.items():
+                if value in conditions and not np.allclose(conditions[value], code):
+                    raise ValueError(
+                        f"condition {value!r} has codes {code} here but {conditions[value]} "
+                        f"for subject {owner[value]}; every subject needs the same codes."
+                    )
+                conditions.setdefault(value, code)
+                owner.setdefault(value, subject)
+            stats.append(
+                subject_statistics(
+                    prepared["data"][:, order], design.codes, design.labels, design.conditions
+                )
+            )
+            codes.append(design.codes)
+            trials.append(prepared["trials"])
+        except Exception as error:
+            raise RuntimeError(
+                f"Hierarchical slopes preparation failed for subject {subject}: {error}"
+            ) from error
+    check_component_identifiability(
+        np.vstack(codes), list(parsed.components), context="the pooled trials"
     )
+    conditions = {value: conditions[value] for value in _ordered_unique(list(conditions))}
+    _check_condition_space(conditions, len(parsed.components), parsed.condition)
+    scale = np.sqrt(np.mean([s.code_ms for s in stats], axis=0))
+    return stats, scale, conditions, channels, time_bins, pd.concat(trials, ignore_index=True)
+
+
+def _prepare_subject(pipeline: EncodingPipeline, *, subject: str) -> dict[str, object]:
+    """Load, select, crop and bin one subject; EEG is returned in µV."""
+
+    epochs, metadata = load_subject_epochs_and_metadata(pipeline.dataset, subject, preload=True)
     if pipeline._metadata_variables:
         metadata = assign_metadata_variables(metadata, pipeline._metadata_variables)
-    selected, training_labels, expression_labels, rows = select_trials(
-        metadata,
-        target=target,
-        conditions=conditions,
-        expression=expression,
-        **pipeline._trial_selection,
-    )
+    selected, rows = select_trials(metadata, **pipeline._trial_selection)
     preparation = pipeline._epoch_preparation
     drop = channels_to_drop(
         epochs,
@@ -461,38 +724,20 @@ def _prepare_subject(
     if drop:
         epochs.drop_channels(drop)
     if preparation["crop"] is not None:
-        epochs.crop(
-            tmin=preparation["crop"][0],
-            tmax=preparation["crop"][1],
-            include_tmax=True,
-        )
+        epochs.crop(tmin=preparation["crop"][0], tmax=preparation["crop"][1], include_tmax=True)
     time_bins, masks = build_time_bins(epochs.times, preparation["time_bin"])
-    data = average_time_bins(epochs.get_data(copy=True)[rows], masks)
+    # MNE stores EEG in volts; the slope model works in µV.
+    data = average_time_bins(epochs.get_data(copy=True)[rows], masks) * 1e6
     channels = build_topography_coord_table(info=epochs.info, channels=list(epochs.ch_names))
-
-    trials = selected.copy()
-    trials.insert(2, "training_group", training_labels)
-    trials.insert(3, "expression_group", expression_labels)
-    leading = ["subject_index", "epoch_index", "training_group", "expression_group"]
-    trials = trials[[*leading, *[column for column in trials.columns if column not in leading]]]
+    leading = ["subject_index", "epoch_index"]
+    trials = selected[[*leading, *[c for c in selected.columns if c not in leading]]]
     return {
         "data": data,
         "metadata": selected,
-        "training_labels": training_labels,
-        "expression_labels": expression_labels,
         "trials": trials,
         "channels": channels,
         "time_bins": time_bins,
     }
-
-
-def _name_coefficient_channels(encoded: SubjectEncoding, channels: pd.DataFrame) -> None:
-    table = encoded.tables["coefficients"].copy()
-    names = dict(enumerate(channels["channel"].tolist()))
-    table["channel"] = table.pop("channel_index").map(names)
-    encoded.tables["coefficients"] = table[
-        ["subject_index", "time", "channel", "predictor", "beta"]
-    ]
 
 
 def _input_fingerprint(pipeline: EncodingPipeline, subject: str) -> str:

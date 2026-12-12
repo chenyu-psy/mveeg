@@ -6,7 +6,6 @@ import pytest
 
 from mveeg._values import is_value_list, value_list
 from mveeg.decoding._prepare import validate_groups
-from mveeg.encoding._prepare import validate_groups as validate_encoding_groups
 
 
 def test_value_lists_accept_arrays_and_pandas_but_not_strings_or_sets():
@@ -24,7 +23,5 @@ def test_group_mappings_accept_unique_values():
     classes, evidence = validate_groups({"low": np.array([2]), "high": loads.unique()[1:]}, None)
     assert classes == {"low": [2], "high": [4, 6]}
     assert evidence == classes
-    conditions, _ = validate_encoding_groups({"low": pd.Index([2])}, None)
-    assert conditions == {"low": [2]}
     with pytest.raises(TypeError, match="list or array"):
         validate_groups({"low": "2", "high": [4]}, None)
