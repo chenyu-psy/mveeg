@@ -49,7 +49,13 @@ such as velocity or resolution are ignored.
 
 `load_behavior()` may match several files, for example one CSV per block. They
 are stacked in sorted file order, the same order used to concatenate EEG files,
-and must share the same columns.
+and must share the same columns. Files are read with nullable dtypes, so an
+integer column with a missing value stays integer and subjects agree on its
+[trial-table type](dataset.md#trial-table). All file columns are kept by default;
+`load_behavior(..., columns=["trial", "rt", "acc"])` keeps only the listed
+columns, in that order. A listed column missing from a subject's files stops
+the build and names the subject, so a misspelled name is caught. The `include`
+row filter runs before the selection and may use unlisted columns.
 
 Without `trial_sequences`, every matching `event_id` event starts one epoch.
 With sequences, the mapping value defines the required ordered event codes and

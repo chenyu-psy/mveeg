@@ -47,6 +47,39 @@ def fit_ridge(
     return betas.reshape(design.shape[1], data.shape[1], data.shape[2])
 
 
+def fit_orthogonal(
+    data: np.ndarray,
+    condition_indicators: np.ndarray,
+    theory: np.ndarray,
+    weights: np.ndarray,
+    component_penalty: float,
+    residual_penalty: float,
+) -> np.ndarray:
+    """Denoise condition means with residuals constrained orthogonal to theory.
+
+    The loss is weighted condition-mean squared error (weights sum to one),
+    plus ridge on theoretical components and weighted ridge on residual patterns.
+    The intercept belongs to the theory space and remains unpenalized.
+    """
+    counts = condition_indicators.sum(axis=0)
+    if np.any(counts == 0):
+        raise ValueError("Every training fold needs every condition for orthogonal encoding.")
+    means = condition_indicators.T @ data.reshape(len(data), -1) / counts[:, None]
+    root_weight = np.sqrt(weights)
+    weighted_theory = root_weight[:, None] * theory
+    weighted_means = root_weight[:, None] * means
+    # QR avoids subtracting two nearly equal normal-equation projections.
+    q, r = np.linalg.qr(weighted_theory, mode="reduced")
+    residual = (weighted_means - q @ (q.T @ weighted_means)) / root_weight[:, None]
+    penalties = np.full(theory.shape[1], component_penalty)
+    penalties[0] = 0
+    augmented = np.vstack([r, np.diag(np.sqrt(penalties))])
+    response = np.vstack([q.T @ weighted_means, np.zeros((theory.shape[1], means.shape[1]))])
+    beta = np.linalg.lstsq(augmented, response, rcond=None)[0]
+    residual /= 1.0 + residual_penalty
+    return np.concatenate([beta, residual]).reshape(-1, data.shape[1], data.shape[2])
+
+
 def estimate_channel_covariance(
     residuals: np.ndarray,
     *,
@@ -108,29 +141,30 @@ def estimate_channel_covariance(
     )
 
 
-def compute_pattern_expression(
-    data: np.ndarray,
+def expression_filters(
     beta_patterns: np.ndarray,
     precision_matrices: np.ndarray,
     *,
     denominator_tol: float = 1e-12,
 ) -> tuple[np.ndarray, list[dict[str, int | str]]]:
-    """Compute covariance-whitened signed component expression."""
+    """Return covariance-whitened, unit-scaled component filters.
 
-    data = np.asarray(data, dtype=float)
+    The filter for a component at one time bin is
+    ``inv(Sigma) beta / sqrt(beta' inv(Sigma) beta)``, so applying it to
+    centered EEG gives signed pattern expression. Every expression score,
+    at the fitted time or at another time, uses these filters. A filter whose
+    denominator is too small is NaN and reported in the returned warnings.
+    """
+
     beta_patterns = np.asarray(beta_patterns, dtype=float)
     precision_matrices = np.asarray(precision_matrices, dtype=float)
-    if data.ndim != 3:
-        raise ValueError("data must have shape (trials, channels, times).")
     if beta_patterns.ndim != 3:
         raise ValueError("beta_patterns must have shape (components, channels, times).")
-    n_trials, n_channels, n_times = data.shape
-    if beta_patterns.shape[1:] != (n_channels, n_times):
-        raise ValueError("beta_patterns must match data channels and times.")
+    _, n_channels, n_times = beta_patterns.shape
     if precision_matrices.shape != (n_times, n_channels, n_channels):
         raise ValueError("precision_matrices have the wrong shape.")
 
-    expression = np.full((n_trials, beta_patterns.shape[0], n_times), np.nan)
+    filters = np.full(beta_patterns.shape, np.nan)
     warnings: list[dict[str, int | str]] = []
     for time_index in range(n_times):
         precision = precision_matrices[time_index]
@@ -145,7 +179,18 @@ def compute_pattern_expression(
                     }
                 )
                 continue
-            expression[:, component_index, time_index] = (
-                data[:, :, time_index] @ precision @ beta
-            ) / np.sqrt(denominator_squared)
-    return expression, warnings
+            filters[component_index, :, time_index] = (precision @ beta) / np.sqrt(
+                denominator_squared
+            )
+    return filters, warnings
+
+
+def compute_pattern_expression(data: np.ndarray, filters: np.ndarray) -> np.ndarray:
+    """Apply each time bin's filters to centered EEG at the same time bin."""
+
+    data = np.asarray(data, dtype=float)
+    if data.ndim != 3:
+        raise ValueError("data must have shape (trials, channels, times).")
+    if filters.shape[1:] != data.shape[1:]:
+        raise ValueError("filters must match data channels and times.")
+    return np.einsum("nct,kct->nkt", data, filters)

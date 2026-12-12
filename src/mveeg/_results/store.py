@@ -8,6 +8,9 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+from .._dataset.metadata import IDENTITY_COLUMNS
+from .._dataset.trials import logical_type, validate_trial_names
+
 
 def normalize_result_path(file: str | Path, *, analysis: str) -> Path:
     """Normalize a caller-provided DuckDB result path, appending ``.duckdb`` if needed."""
@@ -183,6 +186,57 @@ def completed_subjects(path: Path) -> int:
             connection.execute(
                 "SELECT COUNT(*) FROM subjects WHERE status = 'complete'"
             ).fetchone()[0]
+        )
+
+
+_DUCKDB_TRIAL_TYPES = {
+    "VARCHAR": "text",
+    "BOOLEAN": "boolean",
+    "TINYINT": "integer",
+    "SMALLINT": "integer",
+    "INTEGER": "integer",
+    "BIGINT": "integer",
+    "HUGEINT": "integer",
+    "UTINYINT": "integer",
+    "USMALLINT": "integer",
+    "UINTEGER": "integer",
+    "UBIGINT": "integer",
+    "FLOAT": "float",
+    "DOUBLE": "float",
+}
+
+
+def require_matching_trial_types(path: Path, trials: pd.DataFrame) -> None:
+    """Require a subject's trial rows to fit the saved ``trials`` table.
+
+    Run before model fitting, so a subject stops before any work instead of
+    failing or being cast silently when it is saved: column names must be
+    unique ignoring case, and each column must have the saved column's type.
+    Columns without values in this subject are not compared.
+    """
+
+    validate_trial_names(
+        [column for column in trials.columns if column not in IDENTITY_COLUMNS],
+        context="Result trial table",
+    )
+    if not path.exists():
+        return
+    with duckdb.connect(str(path)) as connection:
+        if not table_exists(connection, "trials"):
+            return
+        saved = {
+            row[1]: _DUCKDB_TRIAL_TYPES.get(str(row[2]).upper())
+            for row in connection.execute("PRAGMA table_info('trials')").fetchall()
+        }
+    for column in trials.columns:
+        saved_type = saved.get(column)
+        current_type = logical_type(trials[column])
+        if saved_type is None or current_type is None or saved_type == current_type:
+            continue
+        raise ValueError(
+            f"Trial column {column!r} is {current_type} for this subject but {saved_type} in "
+            "the result file's earlier subjects. Make transform_metadata() return one type "
+            "for every subject."
         )
 
 

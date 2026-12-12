@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from numbers import Number
 
 import numpy as np
 import pandas as pd
 
 IDENTITY_COLUMNS = ("subject_index", "epoch_index")
 ARTIFACT_METADATA_COLUMNS = ("initial_status", "final_status", "epoch_reasons")
-_METADATA_FLOAT_ATOL = 5e-4
 
 
 def assign_metadata_variables(
@@ -101,42 +99,10 @@ def validate_identity(metadata: pd.DataFrame, *, context: str) -> None:
         raise ValueError(f"{context} must have unique subject_index + epoch_index keys.")
 
 
-def validate_metadata_mirror(
-    epochs_metadata: pd.DataFrame,
-    events_metadata: pd.DataFrame,
-) -> None:
-    """Require FIF metadata and events.tsv to contain the same base table."""
-
-    left = normalize_identity(epochs_metadata, context="epochs metadata")
-    right = normalize_identity(events_metadata, context="events.tsv")
-    if len(left) != len(right):
-        raise ValueError("Epochs metadata and events.tsv must contain the same number of rows.")
-    if list(left.columns) != list(right.columns):
-        raise ValueError(
-            "Epochs metadata and events.tsv must contain the same columns in the same order."
-        )
-    try:
-        pd.testing.assert_frame_equal(
-            left,
-            right,
-            check_dtype=False,
-            check_exact=False,
-            rtol=0,
-            atol=_METADATA_FLOAT_ATOL,
-            check_categorical=False,
-        )
-    except AssertionError as error:
-        detail = _first_mismatch(left, right)
-        raise ValueError(
-            "Epochs metadata and events.tsv must contain the same values in the same trial "
-            f"order. {detail}"
-        ) from error
-
-
 def merge_artifact_metadata(metadata: pd.DataFrame, artifacts: pd.DataFrame) -> pd.DataFrame:
     """Key-merge the three analysis-facing artifact fields into metadata."""
 
-    base = normalize_identity(metadata, context="events.tsv")
+    base = normalize_identity(metadata, context="trial table")
     sidecar = normalize_identity(artifacts, context="artifacts.tsv")
     missing = sorted(set(ARTIFACT_METADATA_COLUMNS).difference(sidecar.columns))
     if missing:
@@ -157,7 +123,7 @@ def merge_artifact_metadata(metadata: pd.DataFrame, artifacts: pd.DataFrame) -> 
             orient="records"
         )
         raise ValueError(
-            "events.tsv and artifacts.tsv must contain exactly the same trial keys. "
+            "The trial table and artifacts.tsv must contain exactly the same trial keys. "
             f"Mismatches: {mismatches[:10]}"
         )
     merged = merged.drop(columns="_merge")
@@ -168,27 +134,3 @@ def merge_artifact_metadata(metadata: pd.DataFrame, artifacts: pd.DataFrame) -> 
     ):
         raise ValueError("Artifact merge changed trial order.")
     return merged
-
-
-def _first_mismatch(left: pd.DataFrame, right: pd.DataFrame) -> str:
-    for column in left.columns:
-        for position, (left_value, right_value) in enumerate(
-            zip(left[column], right[column], strict=True)
-        ):
-            left_missing = pd.isna(left_value)
-            right_missing = pd.isna(right_value)
-            if left_missing or right_missing:
-                matches = bool(left_missing and right_missing)
-            elif isinstance(left_value, Number) and isinstance(right_value, Number):
-                matches = bool(
-                    np.isclose(left_value, right_value, rtol=0, atol=_METADATA_FLOAT_ATOL)
-                )
-            else:
-                matches = bool(left_value == right_value)
-            if not matches:
-                epoch_index = int(right.iloc[position]["epoch_index"])
-                return (
-                    f"First mismatch at row {position} (epoch_index={epoch_index}), "
-                    f"column {column!r}: FIF={left_value!r}, events.tsv={right_value!r}."
-                )
-    return ""

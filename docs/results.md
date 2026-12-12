@@ -34,6 +34,12 @@ staged preprocessing datasets are aborted before the error is raised.
 analysis-specific role columns. Remaining experimental metadata is dynamic and
 preserves its post-transform order. Decoding may restrict these dynamic columns
 with `store_metadata`; the fixed identity and role columns remain unchanged.
+Column types follow the dataset's [trial table](dataset.md#trial-table). Before
+fitting each subject, encoding and decoding check its trial rows against the
+saved `trials` table: names must be unique ignoring case, and every column must
+keep the type earlier subjects saved, including columns added by
+`transform_metadata()`. A mismatch stops that subject before any model work
+instead of being cast when the rows are inserted.
 
 Scientific result tables have explicit, analysis-specific columns and order.
 Writers reject missing, extra, or reordered fixed columns. Support tables such
@@ -43,6 +49,14 @@ trip, so dtype differences and float rounding are ignored. Channels are matched
 by name, so subjects may store them in a different order.
 
 See [Decoding](decoding.md) and [Encoding](encoding.md) for their full tables.
+Encoding also saves zero-code reference results for every component whose
+condition design contains code 0. These additive tables keep raw scores and use
+distinct public trial counts; auxiliary reference projections are not
+independent trials. See the
+[reference contract](encoding.md#zero-code-expression-references).
+With `generalization=True`, Encoding also saves training-time by test-time
+condition means; see
+[temporal generalization](encoding.md#temporal-generalization).
 
 ## Channel coordinates
 

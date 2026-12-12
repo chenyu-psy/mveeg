@@ -24,10 +24,19 @@ from .._dataset.manifest import (
 from .._dataset.metadata import assign_metadata_variables, validate_metadata_variables
 from .._dataset.selection import read_subject_selection
 from .._provenance import fingerprint, fingerprint_files, settings_fingerprint
-from .._results.store import delete_subject, update_analysis_fingerprint
+from .._results.store import (
+    delete_subject,
+    require_matching_trial_types,
+    update_analysis_fingerprint,
+)
 from .._values import is_value_list, value_list
 from ._analysis import SubjectEncoding, encode_subject
-from ._prepare import DEFAULT_DROP_TYPES, select_trials, validate_groups
+from ._prepare import (
+    DEFAULT_DROP_TYPES,
+    normalize_condition_weights,
+    select_trials,
+    validate_groups,
+)
 from ._storage import (
     SUBJECT_TABLES,
     completed_subjects,
@@ -35,6 +44,7 @@ from ._storage import (
     mark_failed,
     mark_pending,
     read_analysis,
+    referenced_components,
     result_path,
     subject_state,
     write_subject,
@@ -59,7 +69,11 @@ class EncodingPipeline:
             "drop_channel_types": list(DEFAULT_DROP_TYPES),
             "drop_channels": [],
         }
-        self._model = {"penalty": {"component": 1.0, "condition": 0.1}}
+        self._model = {
+            "penalty": {"component": 0.0, "condition": 0.1},
+            "method": "orthogonal",
+            "weights": None,
+        }
         self._cv = {"folds": 5, "seed": None}
 
     def transform_metadata(
@@ -139,16 +153,33 @@ class EncodingPipeline:
         self,
         *,
         penalty: Mapping[str, float] | None = None,
+        method: str = "orthogonal",
+        weights: Mapping[str, float] | None = None,
     ) -> EncodingPipeline:
-        """Configure component and condition ridge penalties.
+        """Choose the orthogonal condition decomposition (default) or ridge.
 
-        Omitted keys keep their defaults (component 1.0, condition 0.1). The
-        component penalty may be 0 (unpenalized). The condition penalty must be
-        positive because the condition one-hot block is collinear with the
-        intercept.
+        Use the default orthogonal method when every training condition has one
+        fixed code per component. Use ``method="ridge"`` when a component varies
+        from trial to trial within a condition, such as a per-trial covariate.
+
+        Omitted penalty keys keep their method's defaults: component 1.0 for
+        ridge and 0.0 for orthogonal, condition 0.1 for both. The component
+        penalty may be 0 (unpenalized); the condition penalty must be
+        positive. Orthogonal mode requires condition-constant, identifiable
+        theoretical codes. Its weights define the condition population, with
+        equal weights by default. Its penalties apply to a weighted mean loss,
+        unlike ridge's trial-level sum loss, so their numerical scales are not
+        interchangeable.
         """
 
-        values = {"component": 1.0, "condition": 0.1}
+        if method not in {"ridge", "orthogonal"}:
+            raise ValueError("method must be 'ridge' or 'orthogonal'.")
+        if method == "ridge" and weights is not None:
+            raise ValueError("Condition weights apply only to method='orthogonal'.")
+        # Orthogonal theory patterns are identified without a penalty, and on
+        # its mean-scale loss a component penalty of 1 already removes most of
+        # the amplitude of 0/1 codes, so that method defaults to no shrinkage.
+        values = {"component": 0.0 if method == "orthogonal" else 1.0, "condition": 0.1}
         supplied = {} if penalty is None else dict(penalty)
         unknown = sorted(set(supplied).difference(values))
         if unknown:
@@ -163,6 +194,8 @@ class EncodingPipeline:
         if values["component"] < 0 or values["condition"] <= 0:
             raise ValueError("component penalty must be >= 0 and condition penalty must be > 0.")
         self._model = {"penalty": values}
+        if method == "orthogonal":
+            self._model.update(method=method, weights=None if weights is None else dict(weights))
         return self
 
     def setup_cv(
@@ -187,12 +220,24 @@ class EncodingPipeline:
         target: str,
         conditions: Mapping[str, Sequence[object]],
         expression: Mapping[str, Sequence[object]] | None = None,
+        generalization: bool = False,
         file: str | Path,
         recompute: str = "never",
         n_jobs: int = 1,
         progress: bool = True,
     ) -> None:
-        """Fit encoding and write the documented DuckDB result tables."""
+        """Fit encoding and write the documented DuckDB result tables.
+
+        Components whose condition design contains code 0 also get referenced
+        expression: for each fold and time, the mean held-out expression of
+        code-0 trials is subtracted, so 0 means "same as code-0 trials". Raw
+        expression and condition differences are unchanged.
+
+        With ``generalization=True``, each fold model fitted at one time bin
+        also scores its held-out trials at every other time bin. Condition
+        means are written to ``generalization`` and, for referenced
+        components, ``referenced_generalization``.
+        """
 
         self._refresh_dataset()
         if not isinstance(formula, str) or formula.strip() == "":
@@ -201,10 +246,15 @@ class EncodingPipeline:
             raise ValueError("target must be a non-empty post-transform metadata column.")
         if recompute not in {"never", "changed", "all"}:
             raise ValueError("recompute must be 'never', 'changed', or 'all'.")
+        if not isinstance(generalization, bool):
+            raise TypeError("generalization must be True or False.")
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
         condition_map, expression_map = validate_groups(conditions, expression)
+        model = dict(self._model)
+        if model.get("method") == "orthogonal":
+            model["weights"] = normalize_condition_weights(condition_map, model["weights"])
         path = result_path(file)
         existing = read_analysis(path)
         seed = self._cv["seed"]
@@ -217,12 +267,21 @@ class EncodingPipeline:
             "metadata_variables": list(self._metadata_variables),
             "trial_selection": self._trial_selection,
             "epoch_preparation": self._epoch_preparation,
-            "model": self._model,
+            "model": model,
             "cv": {**self._cv, "seed": seed},
             "formula": formula,
             "target": target,
             "conditions": condition_map,
             "expression": expression_map,
+            "generalization": generalization,
+        }
+        # Recorded for every analysis: result files written before automatic
+        # references lack the referenced tables and must be recomputed.
+        config["expression_reference"] = {
+            "version": 2,
+            "rule": "condition_constant_components_with_code_zero",
+            "weighting": "equal_eligible_code_zero_trials",
+            "auxiliary": "never_trained_code_zero_trials_under_each_fold_model",
         }
         analysis_fingerprint = settings_fingerprint(config)
         if (
@@ -296,19 +355,35 @@ class EncodingPipeline:
                 condition_order=list(condition_map),
                 formula=formula,
                 penalty=self._model["penalty"],
+                method=model.get("method", "ridge"),
+                weights=model.get("weights"),
                 folds=self._cv["folds"],
                 seed=seed,
                 n_jobs=n_jobs,
                 progress=progress,
+                generalization=generalization,
             )
 
+        expected_references = referenced_components(path)
         for subject in subjects:
             mark_pending(path, subject, fingerprints[subject])
             phase = "preparation"
             try:
                 prepared = prepare(subject)
+                require_matching_trial_types(path, prepared["trials"])
                 phase = "model fitting"
                 encoded = fit(subject, prepared)
+                references = encoded.tables.get("expression_references")
+                referenced = [] if references is None else sorted(set(references["component"]))
+                if expected_references is None:
+                    expected_references = referenced
+                elif referenced != expected_references:
+                    raise ValueError(
+                        f"zero-code references differ between subjects: this subject "
+                        f"references {referenced}, earlier subjects reference "
+                        f"{expected_references}. Every subject needs the same condition "
+                        "codes; check transform_metadata() for this subject."
+                    )
                 phase = "result persistence"
                 _name_coefficient_channels(encoded, prepared["channels"])
                 write_subject(

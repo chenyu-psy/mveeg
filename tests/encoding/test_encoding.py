@@ -17,6 +17,7 @@ from mveeg.encoding._analysis import encode_subject
 from mveeg.encoding._metrics import (
     compute_pattern_expression,
     estimate_channel_covariance,
+    expression_filters,
     fit_ridge,
 )
 from mveeg.encoding._prepare import build_design, parse_formula, validate_groups
@@ -70,12 +71,60 @@ def test_formula_rejects_historical_or_unsupported_syntax(formula, message):
         parse_formula(formula, allowed_predictors={"a", "condition"})
 
 
-def test_component_exact_alias_is_handled_by_ridge():
+def _encode_codes(metadata, labels, formula, *, folds=2):
+    rng = np.random.default_rng(0)
+    conditions = list(dict.fromkeys(labels))
+    return encode_subject(
+        subject="001",
+        data=rng.normal(size=(len(metadata), 2, 1)),
+        metadata=metadata,
+        training_labels=labels,
+        expression_labels=labels,
+        trial_ids=np.arange(len(metadata)),
+        times=np.array([25]),
+        condition_order=conditions,
+        formula=formula,
+        penalty={"component": 1.0, "condition": 0.1},
+        folds=folds,
+        seed=1,
+        progress=False,
+    )
+
+
+def test_duplicate_components_are_rejected_with_their_relation():
     metadata = pd.DataFrame({"a": [0.0, 1.0] * 4, "duplicate": [0.0, 1.0] * 4})
+    labels = np.array(["A", "B"] * 4, dtype=object)
+    with pytest.raises(ValueError, match=r"aliased in the training trials: duplicate = a\."):
+        _encode_codes(metadata, labels, "1 + a + duplicate")
+
+
+def test_components_aliased_with_the_intercept_are_rejected():
+    # Every condition shows color, number, or both, so there is no "neither"
+    # condition and color + number - both is the intercept.
+    codes = {"C": (1.0, 0.0, 0.0), "N": (0.0, 1.0, 0.0), "CN": (1.0, 1.0, 1.0)}
+    labels = np.array(list(codes) * 4, dtype=object)
+    metadata = pd.DataFrame(
+        [dict(zip(["color", "number", "both"], codes[label], strict=True)) for label in labels]
+    )
+    with pytest.raises(ValueError, match=r"both = color \+ number - intercept\."):
+        _encode_codes(metadata, labels, "1 + color + number + both")
+    _encode_codes(metadata, labels, "1 + color + number")
+
+
+def test_component_aliased_only_within_a_training_fold_is_rejected():
+    # x is nonzero in a single trial; the fold that holds it out trains on x == 0.
+    labels = np.array(["A", "B"] * 4, dtype=object)
+    metadata = pd.DataFrame({"a": [0.0, 1.0] * 4, "x": [0.0] * 7 + [1.0]})
+    with pytest.raises(ValueError, match=r"training trials of fold \d+: x = 0\."):
+        _encode_codes(metadata, labels, "1 + a + x")
+
+
+def test_ridge_solves_designs_with_condition_overlap():
+    metadata = pd.DataFrame({"a": [0.0, 1.0] * 4})
     labels = np.array(["A", "B"] * 4, dtype=object)
     design = build_design(
         metadata,
-        formula="1 + a + duplicate",
+        formula="1 + a",
         training_labels=labels,
         condition_order=["A", "B"],
         penalty={"component": 1.0, "condition": 0.1},
@@ -124,16 +173,10 @@ def test_correlation_shrinkage_is_equivariant_to_channel_scaling():
 
     data = rng.normal(size=(5, 3, 1))
     beta = rng.normal(size=(2, 3, 1))
-    expression_a, _ = compute_pattern_expression(
-        data,
-        beta,
-        first.precision[None, :, :],
-    )
-    expression_b, _ = compute_pattern_expression(
-        data * scales[None, :, None],
-        beta * scales[None, :, None],
-        second.precision[None, :, :],
-    )
+    filters_a, _ = expression_filters(beta, first.precision[None, :, :])
+    filters_b, _ = expression_filters(beta * scales[None, :, None], second.precision[None, :, :])
+    expression_a = compute_pattern_expression(data, filters_a)
+    expression_b = compute_pattern_expression(data * scales[None, :, None], filters_b)
     np.testing.assert_allclose(expression_a, expression_b, rtol=1e-10, atol=1e-12)
 
 
@@ -318,8 +361,16 @@ def test_pipeline_writes_public_duckdb_and_condition_view(tmp_path):
             "pattern_expression",
             "design_diagnostics",
             "covariance_diagnostics",
+            # a and b both have code 0, so both get automatic references.
+            "referenced_pattern_expression",
+            "expression_references",
+            "expression_reference_trials",
         }
-        assert "condition_pattern_expression" in views
+        assert {
+            "condition_pattern_expression",
+            "condition_referenced_pattern_expression",
+            "fold_condition_referenced_pattern_expression",
+        } <= views
         assert connection.execute("SELECT status FROM subjects").fetchone()[0] == "complete"
         assert connection.execute(
             "SELECT DISTINCT role FROM predictors ORDER BY role"
@@ -350,7 +401,11 @@ def test_pipeline_writes_public_duckdb_and_condition_view(tmp_path):
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
         assert config["metadata_variables"] == ["a", "b"]
-        assert config["model"]["penalty"] == {"component": 1.0, "condition": 0.1}
+        assert config["model"] == {
+            "penalty": {"component": 0.0, "condition": 0.1},
+            "method": "orthogonal",
+            "weights": {"A": 1 / 3, "B": 1 / 3, "AB": 1 / 3},
+        }
 
 
 def test_pipeline_incrementally_adds_subject_and_rejects_config_change(tmp_path):

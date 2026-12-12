@@ -103,11 +103,14 @@ class RawPipeline:
         *,
         include: Mapping[str, object] | None = None,
         sep: str | None = None,
+        columns: Sequence[str] | None = None,
     ) -> RawPipeline:
         """Register behavior loading and its required pre-alignment row filter.
 
         If ``pattern`` matches several files, they are stacked in sorted order,
-        matching how EEG files are concatenated.
+        matching how EEG files are concatenated. All file columns are kept by
+        default; ``columns`` keeps only the listed ones, in that order. A listed
+        column missing from a subject's files stops the build.
         """
         if self._behavior_loader is not None:
             raise RuntimeError("load_behavior can only be registered once.")
@@ -116,6 +119,15 @@ class RawPipeline:
             "include": None if include is None else dict(include),
             "sep": sep,
         }
+        if columns is not None:
+            if isinstance(columns, str) or not all(
+                isinstance(column, str) and column.strip() for column in columns
+            ):
+                raise TypeError("columns must be a list of column names.")
+            if len(set(columns)) != len(columns):
+                raise ValueError("columns must not repeat a name.")
+            # Added only when given, so existing pipelines keep their fingerprint.
+            self._behavior_loader["columns"] = list(columns)
         return self
 
     def filter_eeg(
@@ -461,7 +473,9 @@ class RawPipeline:
             sep = self._behavior_loader["sep"]
             if sep is None:
                 sep = "\t" if path.suffix.lower() == ".tsv" else ","
-            tables.append(pd.read_csv(path, sep=sep))
+            # Nullable dtypes keep an integer column with missing values integer,
+            # so subjects agree on its trial-table type.
+            tables.append(pd.read_csv(path, sep=sep, dtype_backend="numpy_nullable"))
         columns = list(tables[0].columns)
         for path, table in zip(paths[1:], tables[1:], strict=True):
             if list(table.columns) != columns:
@@ -470,7 +484,17 @@ class RawPipeline:
                     f"{paths[0].name} and {path.name}."
                 )
         table = tables[0] if len(tables) == 1 else pd.concat(tables, ignore_index=True)
-        return steps.filter_table(table, include=self._behavior_loader["include"])
+        table = steps.filter_table(table, include=self._behavior_loader["include"])
+        selected = self._behavior_loader.get("columns")
+        if selected is None:
+            return table
+        missing = [column for column in selected if column not in table.columns]
+        if missing:
+            raise ValueError(
+                f"Behavior column {missing[0]!r} listed in load_behavior(columns=...) is not "
+                f"in the behavior files of {subject_dir.name}."
+            )
+        return table.loc[:, list(selected)]
 
     def _input_paths(self, subject_dir: Path) -> list[Path]:
         """Return every registered source file used for one subject."""

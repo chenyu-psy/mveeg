@@ -280,7 +280,7 @@ def test_raw_pipeline_builds_sequence_dataset_with_serializable_event_codes(
     dataset = pipeline.build_epochs(tmp_path / "prepared", task="test", progress=False)
     provenance = json.loads((dataset.root / "provenance.json").read_text())
 
-    assert provenance["schema_version"] == 2
+    assert provenance["schema_version"] == 3
     assert provenance["pipeline_fingerprint"] == fingerprint(pipeline._pipeline_spec())
     assert set(provenance["pipeline"]["steps"][0]["trial_sequences"]) == {"10", "20"}
     assert provenance["pipeline"]["steps"][0]["time_zero"] == {"10": 10, "20": 20}

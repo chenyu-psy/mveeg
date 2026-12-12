@@ -24,6 +24,9 @@ class EncodingDesign:
     components: tuple[str, ...]
     component_indices: tuple[int, ...]
     interactions: tuple[str, ...]
+    method: str = "ridge"
+    condition_design: np.ndarray | None = None
+    condition_weights: np.ndarray | None = None
 
 
 def validate_groups(
@@ -83,6 +86,64 @@ def select_trials(
     return selected, training_labels[mask], expression_labels[mask], rows
 
 
+def check_component_identifiability(
+    design: EncodingDesign,
+    rows: np.ndarray,
+    *,
+    context: str,
+) -> None:
+    """Reject aliased components, whose patterns the data cannot separate.
+
+    Only the intercept-plus-component block is checked. Its overlap with the
+    condition basis is intentional and handled by ridge. When components are
+    exactly dependent in the given trials, ridge still returns coefficients,
+    but how signal is split among the aliased terms is set by the penalties
+    rather than by the data, so their patterns and expression are not
+    interpretable.
+    """
+
+    block = design.matrix[rows, : 1 + len(design.components)]
+    names = design.predictors["predictor"].tolist()[: block.shape[1]]
+    if np.linalg.matrix_rank(block) == block.shape[1]:
+        return
+    relations = []
+    independent: list[int] = []
+    for column in range(block.shape[1]):
+        candidate = [*independent, column]
+        if np.linalg.matrix_rank(block[:, candidate]) == len(candidate):
+            independent = candidate
+            continue
+        weights = np.linalg.lstsq(block[:, independent], block[:, column], rcond=None)[0]
+        terms = []
+        for index, weight in zip(independent, weights, strict=True):
+            if abs(weight) < 1e-8:
+                continue
+            magnitude = "" if np.isclose(abs(weight), 1.0) else f"{abs(weight):.3g}*"
+            sign = "-" if weight < 0 else "+"
+            terms.append((weight < 0, f"{sign} {magnitude}{names[index]}"))
+        # Positive terms first, so relations read like "c = a + b - intercept".
+        terms.sort(key=lambda term: term[0])
+        right = " ".join(text for _, text in terms).removeprefix("+ ") if terms else "0"
+        relations.append(f"{names[column]} = {right}")
+    raise ValueError(
+        f"Formula components are aliased in {context}: " + "; ".join(relations) + ". "
+        "These patterns cannot be separated by the data. Remove or recode one of the "
+        "terms in each relation."
+    )
+
+
+def normalize_condition_weights(conditions, weights):
+    """Return a fixed positive condition measure normalized to sum to one."""
+    if weights is not None and set(weights) != set(conditions):
+        raise ValueError("weights must name every training condition exactly once.")
+    values = np.array([1.0 if weights is None else weights[c] for c in conditions], dtype=float)
+    if not np.isfinite(values).all() or np.any(values <= 0):
+        raise ValueError("Condition weights must be finite and positive.")
+    values /= values.max()
+    values /= values.sum()
+    return dict(zip(conditions, values, strict=True))
+
+
 def build_design(
     metadata: pd.DataFrame,
     *,
@@ -90,6 +151,8 @@ def build_design(
     training_labels: np.ndarray,
     condition_order: Sequence[str],
     penalty: Mapping[str, float],
+    method: str = "ridge",
+    weights: Mapping[str, float] | None = None,
 ) -> EncodingDesign:
     """Build the numeric component design and complete condition basis."""
 
@@ -131,6 +194,25 @@ def build_design(
         penalties.append(float(penalty["condition"]))
 
     matrix = np.column_stack(columns)
+    condition_design, condition_weights = None, None
+    if method == "orthogonal":
+        condition_design = []
+        for condition in condition_order:
+            values = matrix[training_labels == condition, :component_count]
+            if not len(values):
+                raise ValueError(f"Missing training condition {condition!r}.")
+            if not np.all(values == values[0]):
+                raise ValueError(
+                    "The default orthogonal method requires one code per training "
+                    f"condition, but {condition!r} varies within condition. "
+                    "Use setup_model(method='ridge') for trial-varying codes."
+                )
+            condition_design.append(values[0])
+        # Aliased theory is rejected for both methods by
+        # check_component_identifiability before any fold is fitted.
+        condition_design = np.asarray(condition_design)
+        weights = normalize_condition_weights(condition_order, weights)
+        condition_weights = np.array([weights[c] for c in condition_order])
 
     predictors = pd.DataFrame(
         {
@@ -146,6 +228,9 @@ def build_design(
         components=tuple(parsed["predictors"]),
         component_indices=tuple(range(1, component_count)),
         interactions=tuple(parsed["interactions"]),
+        method=method,
+        condition_design=condition_design,
+        condition_weights=condition_weights,
     )
 
 
