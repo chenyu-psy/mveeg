@@ -1,0 +1,36 @@
+name: Main PR source
+
+# Releases reach main only from develop: a release-prep branch merges into
+# develop first, then develop opens the release PR into main. protect-main
+# requires this check, so a PR into main from any other branch cannot merge.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+
+permissions: {}
+
+jobs:
+  pr-source-is-develop:
+    name: pr-source-is-develop
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Require develop of this repository as the source branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "${HEAD_REF}" != "develop" ] || [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
+            echo "PRs into main must come from ${BASE_REPO}:develop, not ${HEAD_REPO}:${HEAD_REF}." >&2
+            echo "Merge this branch into develop first, then open the release PR from develop." >&2
+            exit 1
+          fi
+          echo "Source is ${HEAD_REPO}:develop."

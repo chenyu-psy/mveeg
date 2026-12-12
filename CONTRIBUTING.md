@@ -14,6 +14,8 @@
 
 Do not commit or push directly to `main` or `develop`. Those branches are
 integration and release branches and should only change through pull requests.
+Pull requests into `main` must come from `develop`: the required
+`pr-source-is-develop` check fails for any other source branch.
 
 ## Version Updates
 
