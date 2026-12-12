@@ -1,0 +1,114 @@
+"""Public prior objects for the Bayesian slope models."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from numbers import Real
+
+
+@dataclass(frozen=True)
+class LogNormal:
+    """Log-normal prior on a pattern size (µV per code SD).
+
+    ``median`` is the prior median and ``factor`` the multiplicative change
+    of one prior SD, so the log size is Normal(log(median), log(factor)).
+    """
+
+    median: float
+    factor: float
+
+    @property
+    def distribution(self) -> str:
+        return "lognormal"
+
+    def settings(self) -> dict[str, float]:
+        return {"median": self.median, "factor": self.factor}
+
+
+@dataclass(frozen=True)
+class LKJ:
+    """LKJ prior on the correlation of subject deviations."""
+
+    eta: float
+
+    @property
+    def distribution(self) -> str:
+        return "lkj"
+
+    def settings(self) -> dict[str, float]:
+        return {"eta": self.eta}
+
+
+def lognormal(*, median: float = 0.5, factor: float = 10.0) -> LogNormal:
+    """Log-normal prior on a pattern size.
+
+    A pattern size is the RMS over channels of a pattern in µV per SD of its
+    code. ``median`` is in µV per code SD; ``factor`` is one prior SD on the
+    log scale (``factor=10``: 68% of the prior lies between median / 10 and
+    median x 10). The default ``lognormal(median=0.5, factor=10)`` is brms's
+    ``lognormal(-0.69, 2.30)`` on the size in µV per code SD. Arguments are
+    keyword-only because brms's positional arguments are meanlog and sdlog.
+    """
+
+    median = _positive("median", median)
+    factor = _positive("factor", factor)
+    if factor <= 1:
+        raise ValueError("lognormal factor must be greater than 1.")
+    return LogNormal(median=median, factor=factor)
+
+
+def lkj(eta: float = 1.0) -> LKJ:
+    """LKJ(eta) prior on the correlation matrix of subject deviations.
+
+    ``eta=1`` is uniform over correlation matrices; larger values favor
+    correlations near 0.
+    """
+
+    return LKJ(eta=_positive("eta", eta))
+
+
+def _positive(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a positive number.")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number.")
+    return value
+
+
+def resolve_priors(
+    prior: Mapping[str, object] | None,
+    *,
+    classes: dict[str, type],
+    function: str,
+) -> dict[str, LogNormal | LKJ]:
+    """Merge user priors with the defaults for the classes present in the model.
+
+    ``classes`` maps each prior class of the model to its required family.
+    Omitted classes keep the defaults; unknown classes, classes the formula
+    does not contain, and other families raise errors.
+    """
+
+    defaults = {LogNormal: lognormal(), LKJ: lkj()}
+    if prior is None:
+        prior = {}
+    if not isinstance(prior, Mapping):
+        raise TypeError("prior must be a dict from prior class to lognormal(...) or lkj(...).")
+    out = {name: defaults[family] for name, family in classes.items()}
+    for name, value in prior.items():
+        if name not in classes:
+            raise ValueError(
+                f"{function}() has no prior class {name!r} for this formula; "
+                f"its classes are {sorted(classes)}."
+            )
+        family = classes[name]
+        if not isinstance(value, family):
+            maker = "lognormal(median=..., factor=...)" if family is LogNormal else "lkj(eta)"
+            raise TypeError(
+                f"prior[{name!r}] must be encoding.{maker}; got {value!r}. "
+                "Other distributions are not supported in this version."
+            )
+        out[name] = value
+    return out

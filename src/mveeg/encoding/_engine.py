@@ -1,0 +1,733 @@
+"""Bayesian slope model for one time bin: likelihood, integrator, and summaries.
+
+Model, after within-subject centering (subject intercepts are always per
+subject) and per-subject scalar noise normalization:
+
+    y_s = L_s (theta_pop + theta_s) + e_s,     rows of e_s ~ N(0, Sigma)
+    L_s = [X_s / s_x, Z_s]                     (standardized codes, condition basis)
+    theta_pop[j] ~ N(0, d_pop[j] Sigma),  theta_s[j] ~ N(0, d_sub[j] Sigma)
+    p(Sigma) propto |Sigma|^{-(p+1)/2}
+
+so y ~ MN(0, V, Sigma), V = I + U D U', and with the patterns and Sigma
+integrated analytically
+
+    log p(y | d) = const - p/2 log|V| - n_eff/2 log|y' V^-1 y|.
+
+Only the log pattern variances (and atanh partial correlations of correlated
+subject deviations) are sampled. Variance names: ``g{k}`` population slope k,
+``h{k}`` subject-deviation SD of slope k, ``kp`` population condition
+patterns, ``ks`` subject condition patterns, ``y{i}{j}`` partial correlation
+of the subject deviations of slopes i and j. Excluding a term removes its
+columns, a genuine restriction rather than a tiny variance.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy import optimize
+from scipy.special import betaln, gammaln, logsumexp
+from scipy.stats import multivariate_normal
+
+# Log-variance support of every size prior. Variance e^6 is a per-channel
+# effect of about 20 noise SD: impossible for EEG and numerically unstable.
+LOG_VAR_BOUNDS = (-35.0, 6.0)
+# Partial correlations are sampled on the atanh scale within |atanh z| <= 4.
+CORR_BOUND = 4.0
+# Internal integrator settings (recorded in the analysis configuration).
+SAMPLER = {"method": "ensemble_stretch_bridge", "n_steps": 1000, "n_proposals": 5000}
+
+
+@dataclass
+class BinStats:
+    """Sufficient statistics of one time bin (already centered and normalized)."""
+
+    A: np.ndarray  # (S, m, m)  L_s' L_s
+    B: np.ndarray  # (S, m, p)  L_s' y_s
+    C: np.ndarray  # (p, p)     sum_s y_s' y_s
+    n_eff: int  # sum_s (n_s - 1)
+    K: int  # number of slope columns (first K of m)
+
+
+@dataclass
+class ModelSpec:
+    """Which terms are present, and their log-normal size priors.
+
+    ``r_*`` is the prior median of a pattern size in noise units (the square
+    root of its variance) and ``sd_*`` the prior SD of the log size, so the
+    log variance has mean ``2 log r`` and SD ``2 sd``. ``corr_sub`` gives the
+    subject deviations of the slopes an LKJ(``lkj_eta``) correlation.
+    """
+
+    pop_slopes: tuple[bool, ...]
+    sub_slopes: tuple[bool, ...]
+    pop_residual: bool = True
+    sub_residual: bool = True
+    r_slope: float = 0.5
+    r_random: float = 0.5
+    r_residual: float = 0.5
+    sd_slope: float = float(np.log(10.0))
+    sd_random: float = float(np.log(10.0))
+    sd_residual: float = float(np.log(10.0))
+    corr_sub: bool = False
+    lkj_eta: float = 1.0
+
+
+def _groups(spec: ModelSpec, K: int, m: int):
+    """Return active columns, their hyperparameter index, names and priors."""
+    names, rscale, lnsd = [], [], []
+    pop_cols, pop_hyper, sub_cols, sub_hyper = [], [], [], []
+    for k in range(K):
+        if spec.pop_slopes[k]:
+            pop_cols.append(k)
+            pop_hyper.append(len(names))
+            names.append(f"g{k}")
+            rscale.append(spec.r_slope)
+            lnsd.append(spec.sd_slope)
+    if spec.pop_residual and m > K:
+        idx = len(names)
+        names.append("kp")
+        rscale.append(spec.r_residual)
+        lnsd.append(spec.sd_residual)
+        pop_cols += list(range(K, m))
+        pop_hyper += [idx] * (m - K)
+    for k in range(K):
+        if spec.sub_slopes[k]:
+            sub_cols.append(k)
+            sub_hyper.append(len(names))
+            names.append(f"h{k}")
+            rscale.append(spec.r_random)
+            lnsd.append(spec.sd_random)
+    if spec.sub_residual and m > K:
+        idx = len(names)
+        names.append("ks")
+        rscale.append(spec.r_residual)
+        lnsd.append(spec.sd_residual)
+        sub_cols += list(range(K, m))
+        sub_hyper += [idx] * (m - K)
+    n_sub = sum(spec.sub_slopes)
+    if spec.corr_sub and n_sub > 1:
+        sub_ids = [k for k in range(K) if spec.sub_slopes[k]]
+        for i in range(1, n_sub):
+            for j in range(i):
+                names.append(f"y{sub_ids[i]}{sub_ids[j]}")
+                rscale.append(np.nan)
+                lnsd.append(np.nan)
+    return (
+        np.array(pop_cols, int),
+        np.array(pop_hyper, int),
+        np.array(sub_cols, int),
+        np.array(sub_hyper, int),
+        names,
+        np.array(rscale),
+        np.array(lnsd),
+    )
+
+
+def lkj_betas(n: int, eta: float) -> list[float]:
+    """Beta(b, b) parameters on (-1, 1) of the C-vine partial correlations of LKJ(eta).
+
+    Partial correlation (i, j) at vine level j (0-based column) has
+    b = eta + (n - 2 - j) / 2 (Lewandowski, Kurowicka & Joe, 2009).
+    """
+    return [eta + (n - 2 - j) / 2 for i in range(1, n) for j in range(i)]
+
+
+class Model:
+    """Marginal likelihood p(y | log variances) for one spec and one time bin."""
+
+    def __init__(self, stats: BinStats, spec: ModelSpec):
+        self.stats = stats
+        S, m, p = stats.B.shape
+        self.S, self.m, self.p = S, m, p
+        a, ah, b, bh, names, rscale, lnsd = _groups(spec, stats.K, m)
+        self.a, self.ah, self.b, self.bh = a, ah, b, bh
+        self.names, self.rscale, self.lnsd = names, rscale, lnsd
+        self.is_corr = np.array([nm[0] == "y" for nm in names], bool)
+        self.var_idx = np.flatnonzero(~self.is_corr)
+        self.corr_idx = np.flatnonzero(self.is_corr)
+        self.cs_idx = self.corr_idx
+        # slope rows come first in a (population) and in b (subject)
+        self.n_slope = int(sum(spec.pop_slopes))
+        self.n_sub_slope = int(sum(spec.sub_slopes))
+        self.corr_beta = np.array(
+            lkj_betas(self.n_sub_slope, spec.lkj_eta) if len(self.cs_idx) else []
+        )
+        self.spec = spec
+        A, B = stats.A, stats.B
+        self.Aaa = A[:, a][:, :, a]
+        self.Aab = A[:, a][:, :, b]
+        self.Abb = A[:, b][:, :, b]
+        self.Ba = B[:, a]
+        self.Bb = B[:, b]
+        self.sum_Aaa = self.Aaa.sum(0)
+        self.sum_Ba = self.Ba.sum(0)
+        # Flattened over subjects so theta-batched sums run as BLAS matmuls.
+        S_, na_, nb_ = self.Aab.shape
+        self.Bb_flatT = self.Bb.reshape(S_ * nb_, p).T  # (p, S*nb)
+        self.Aab_flat = self.Aab.transpose(1, 0, 2).reshape(na_, S_ * nb_)  # (na, S*nb)
+        self.Rb = np.concatenate([self.Bb, self.Aab.transpose(0, 2, 1)], axis=2)  # (S, nb, p+na)
+        # Constant shared by every model with the same data.
+        n = stats.n_eff
+        self.const = -0.5 * n * p * np.log(np.pi) + gammaln((n - np.arange(p)) / 2).sum()
+
+    @property
+    def dim(self) -> int:
+        return len(self.names)
+
+    def log_prior(self, theta: np.ndarray) -> np.ndarray:
+        """Log prior of log variances (plus atanh partial correlations if any)."""
+        theta = np.atleast_2d(theta)
+        lv = self._log_prior_var(theta[:, self.var_idx])
+        if not len(self.corr_idx):
+            return lv
+        z = np.tanh(theta[:, self.corr_idx])
+        b = self.corr_beta
+        # Beta(b, b) on (-1, 1) for each partial correlation, times d z / d atanh z.
+        lc = (
+            (b - 1) * np.log1p(-(z**2)) - (2 * b - 1) * np.log(2) - betaln(b, b) + np.log1p(-(z**2))
+        ).sum(1)
+        inside_c = np.all(np.abs(theta[:, self.corr_idx]) <= CORR_BOUND, axis=1)
+        return np.where(inside_c, lc, -np.inf) + lv
+
+    def corr_chol(self, theta: np.ndarray) -> np.ndarray:
+        """Cholesky factor (n, ns, ns) of the subject-deviation slope correlation."""
+        idx, ns = self.cs_idx, self.n_sub_slope
+        n = theta.shape[0]
+        w = np.zeros((n, ns, ns))
+        w[:, 0, 0] = 1.0
+        z = np.tanh(theta[:, idx])
+        c = 0
+        for i in range(1, ns):
+            ssq = np.zeros(n)
+            for j in range(i):
+                w[:, i, j] = z[:, c] * np.sqrt(1 - ssq)
+                ssq += w[:, i, j] ** 2
+                c += 1
+            w[:, i, i] = np.sqrt(1 - ssq)
+        return w
+
+    def _log_prior_var(self, theta: np.ndarray) -> np.ndarray:
+        r, sd = self.rscale[self.var_idx], 2 * self.lnsd[self.var_idx]
+        m = 2 * np.log(r)
+        lo, hi = LOG_VAR_BOUNDS
+        # Truncation removes < 3% of the prior mass per variance at the default prior.
+        inside = np.all((theta >= lo) & (theta <= hi), axis=1)
+        dens = np.sum(-0.5 * ((theta - m) / sd) ** 2 - np.log(sd * np.sqrt(2 * np.pi)), axis=1)
+        return np.where(inside, dens, -np.inf)
+
+    def solve(self, theta: np.ndarray, moments: bool = False):
+        """Batched log p(y | theta); theta has shape (n, dim)."""
+        theta = np.atleast_2d(theta)
+        n = theta.shape[0]
+        S, p = self.S, self.p
+        var = np.exp(theta)
+        dpop = var[:, self.ah]  # (n, na)
+        dsub = var[:, self.bh]  # (n, nb)
+        na, nb = len(self.a), len(self.b)
+        logdet_v = np.log(dpop).sum(1) + S * np.log(dsub).sum(1)
+        quad = np.broadcast_to(self.stats.C, (n, p, p)).copy()
+        if nb:
+            sub_prec = np.einsum("ij,nj->nij", np.eye(nb), 1 / dsub)
+            if len(self.cs_idx):
+                ms = self.n_sub_slope
+                ws = self.corr_chol(theta)
+                wsinv = np.linalg.solve(ws, np.broadcast_to(np.eye(ms), ws.shape))
+                sd_inv = 1 / np.sqrt(dsub[:, :ms])
+                sub_prec[:, :ms, :ms] = (
+                    np.einsum("nki,nkj->nij", wsinv, wsinv)
+                    * sd_inv[:, :, None]
+                    * sd_inv[:, None, :]
+                )
+                logdet_v += S * 2 * np.log(np.diagonal(ws, axis1=1, axis2=2)).sum(1)
+            F = self.Abb[None] + sub_prec[:, None]
+            Lf = np.linalg.cholesky(F)  # (n, S, nb, nb)
+            logdet_v += 2 * np.log(np.diagonal(Lf, axis1=2, axis2=3)).sum((1, 2))
+            # nb is small (a few slopes), so an explicit inverse then one broadcast
+            # matmul is much faster than solve() on a copied right-hand side.
+            Finv = np.linalg.inv(F)
+            sol = Finv @ self.Rb
+            T, X1 = sol[..., :p], sol[..., p:]
+            Tf = T.reshape(n, S * nb, p)
+            quad -= self.Bb_flatT @ Tf
+            P = self.sum_Aaa[None] - self.Aab_flat @ X1.reshape(n, S * nb, na)
+            q = self.sum_Ba[None] - self.Aab_flat @ Tf
+        else:
+            P = np.broadcast_to(self.sum_Aaa, (n, na, na)).copy()
+            q = np.broadcast_to(self.sum_Ba, (n, na, p)).copy()
+        if na:
+            P = P + np.einsum("ij,nj->nij", np.eye(na), 1 / dpop)
+            Lp = np.linalg.cholesky(P)
+            logdet_v += 2 * np.log(np.diagonal(Lp, axis1=1, axis2=2)).sum(1)
+            mu = np.linalg.solve(P, q)  # (n, na, p) population posterior mean
+            quad -= q.transpose(0, 2, 1) @ mu
+        sign, logdet_q = np.linalg.slogdet(quad)
+        ll = self.const - p / 2 * logdet_v - self.stats.n_eff / 2 * logdet_q
+        ll = np.where(sign > 0, ll, -np.inf)
+        if not moments:
+            return ll
+        out = {"ll": ll, "quad": quad}
+        if na:
+            out["mu_pop"] = mu
+            out["var_pop"] = np.linalg.inv(P)
+        if nb:
+            # Subject deviations: F^-1 (B_b - A_ba mu_pop)
+            out["mu_sub"] = T - np.einsum("nsjk,nkp->nsjp", X1, mu) if na else T
+            out["Finv"] = Finv
+            out["X1"] = X1
+        return out
+
+    def log_post(self, theta):
+        theta = np.atleast_2d(theta)
+        lp = self.log_prior(theta)
+        out = np.full(len(theta), -np.inf)
+        ok = np.isfinite(lp)
+        if ok.any():
+            out[ok] = self.solve(theta[ok]) + lp[ok]
+        return out
+
+
+class FixedCorr:
+    """A model with one correlation coordinate fixed at 0.
+
+    Provides the part of the Model API that ``integrate_bridge`` and
+    ``nested_log_bf`` use. The fixed coordinate's prior density at 0 is
+    divided out as ``Model.log_prior`` writes it (Beta(b, b) on r without
+    renormalizing the truncation), so with two components it is exactly the
+    model with independent deviations.
+    """
+
+    def __init__(self, full: Model, name: str):
+        self.full, self.j = full, full.names.index(name)
+        self.keep = [i for i in range(full.dim) if i != self.j]
+        self.names = [full.names[i] for i in self.keep]
+        self.is_corr = full.is_corr[self.keep]
+        b = full.corr_beta[list(full.corr_idx).index(self.j)]
+        self.lp0 = float(-(2 * b - 1) * np.log(2) - betaln(b, b))
+
+    @property
+    def dim(self):
+        return len(self.keep)
+
+    def log_post(self, theta):
+        theta = np.atleast_2d(theta)
+        th = np.zeros((len(theta), self.full.dim))
+        th[:, self.keep] = theta
+        return self.full.log_post(th) - self.lp0
+
+
+def permuted_order(K: int, a: int, b: int) -> list[int]:
+    """Slope order that puts slopes a and b first (the rest keep their order)."""
+    return [a, b] + [k for k in range(K) if k not in (a, b)]
+
+
+def permuted_stats(st: BinStats, order) -> BinStats:
+    """Reorder the slope columns of the statistics (condition columns keep their place)."""
+    idx = np.concatenate([np.asarray(order), np.arange(st.K, st.A.shape[1])])
+    return BinStats(st.A[:, idx][:, :, idx], st.B[:, idx], st.C, st.n_eff, st.K)
+
+
+def permuted_spec(spec: ModelSpec, order) -> ModelSpec:
+    """The same model with its slopes in ``order``."""
+    return replace(
+        spec,
+        pop_slopes=tuple(spec.pop_slopes[k] for k in order),
+        sub_slopes=tuple(spec.sub_slopes[k] for k in order),
+    )
+
+
+def permute_draws(full: Model, perm: Model, draws: np.ndarray, order) -> np.ndarray:
+    """Map draws of ``full`` to the parameterization of ``perm`` (slopes reordered).
+
+    LKJ is invariant to reordering, so ``perm`` is the same model; only its
+    partial correlations differ. With the pair under test first, the partial
+    correlation ``y10`` of ``perm`` is their plain correlation.
+    """
+    out = np.empty((len(draws), perm.dim))
+    for i, nm in enumerate(perm.names):
+        if nm[0] in "gh":
+            out[:, i] = draws[:, full.names.index(f"{nm[0]}{order[int(nm[1:])]}")]
+        elif nm in ("kp", "ks"):
+            out[:, i] = draws[:, full.names.index(nm)]
+    ids = [k for k in range(full.stats.K) if full.spec.sub_slopes[k]]
+    q = [ids.index(k) for k in order if k in ids]
+    W = full.corr_chol(draws)
+    R = W @ W.transpose(0, 2, 1)
+    R = R[:, q][:, :, q]
+    Wn = np.linalg.cholesky(R)
+    c = 0
+    for i in range(1, len(q)):
+        ssq = np.zeros(len(draws))
+        for j in range(i):
+            z = Wn[:, i, j] / np.sqrt(1 - ssq)
+            out[:, perm.cs_idx[c]] = np.arctanh(np.clip(z, -1 + 1e-15, 1 - 1e-15))
+            ssq += Wn[:, i, j] ** 2
+            c += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Integration
+
+
+@dataclass
+class Evidence:
+    """Result of one integration: log marginal likelihood and posterior draws.
+
+    ``draws`` holds the retained chain in step-major order, so
+    ``draws.reshape(n_kept_steps, n_walkers, dim)`` recovers the chain.
+    ``half_split`` is the |difference| between the bridge estimates from the
+    two halves of the draws swapped; ``ess`` is the effective number of draws
+    of each sampled coordinate.
+    """
+
+    log_ml: float
+    half_split: float
+    ess: np.ndarray
+    mode: np.ndarray
+    draws: np.ndarray
+    n_walkers: int = 0
+    stuck: int = 0
+
+
+def _stretch_mcmc(log_post, init, n_steps, rng, a=2.0, reset_at=()):
+    """Affine-invariant ensemble sampler (Goodman & Weare 2010), vectorized.
+
+    init (W, d) walkers inside the support. Returns chain (n_steps, W, d) and
+    log posterior (n_steps, W). At each step in reset_at (warm-up only), walkers
+    far below the ensemble median are moved onto randomly chosen walkers from
+    the upper half: a walker left on a low plateau (e.g. a variance at ~0) can
+    stay there for thousands of steps because stretch moves never jump more
+    than halfway towards a partner.
+    """
+    W, d = init.shape
+    x = init.copy()
+    lp = log_post(x)
+    chain = np.empty((n_steps, W, d))
+    lps = np.empty((n_steps, W))
+    half = W // 2
+    for t in range(n_steps):
+        if t in reset_at:
+            med = np.median(lp)
+            low = lp < med - (10 + d)
+            if low.any():
+                top = np.where(lp >= med)[0]
+                pick = rng.choice(top, low.sum())
+                sd = x[top].std(0) + 1e-6
+                new = x[pick] + 1e-2 * sd * rng.normal(size=(low.sum(), d))
+                lp_new = log_post(new)
+                ok = np.isfinite(lp_new)  # jitter outside the support: copy exactly
+                new[~ok], lp_new[~ok] = x[pick[~ok]], lp[pick[~ok]]
+                x[low], lp[low] = new, lp_new
+        for s in (slice(0, half), slice(half, W)):
+            other = slice(half, W) if s.start == 0 else slice(0, half)
+            n_s = x[s].shape[0]
+            partners = x[other][rng.integers(0, x[other].shape[0], n_s)]
+            z = ((a - 1) * rng.random(n_s) + 1) ** 2 / a
+            prop = partners + z[:, None] * (x[s] - partners)
+            lp_prop = log_post(prop)
+            log_acc = (d - 1) * np.log(z) + lp_prop - lp[s]
+            acc = np.log(rng.random(n_s)) < log_acc
+            xs, lps_s = x[s], lp[s]
+            xs[acc], lps_s[acc] = prop[acc], lp_prop[acc]
+            x[s], lp[s] = xs, lps_s
+        chain[t], lps[t] = x, lp
+    return chain, lps
+
+
+def _bridge(lp_post, lq_post, lp_prop, lq_prop, n1_eff, tol=1e-10, iters=1000):
+    """Meng & Wong (1996) optimal bridge estimate of log p(y), iterated on the log scale."""
+    l1 = lp_post - lq_post
+    l2 = np.where(np.isfinite(lp_prop), lp_prop - lq_prop, -np.inf)
+    n2 = len(l2)
+    ls1, ls2 = np.log(n1_eff / (n1_eff + n2)), np.log(n2 / (n1_eff + n2))
+
+    def lmean(v):
+        return logsumexp(v) - np.log(len(v))
+
+    logr = float(np.median(l1))
+    for _ in range(iters):
+        num = lmean(l2 - np.logaddexp(ls1 + l2, ls2 + logr))
+        den = lmean(-np.logaddexp(ls1 + l1, ls2 + logr))
+        new = num - den
+        if abs(new - logr) < tol:
+            return float(new)
+        logr = new
+    return float(logr)
+
+
+def ess_1d(x: np.ndarray) -> float:
+    """Effective sample size of a (steps, walkers) trace.
+
+    Geyer's initial positive sequence on the autocorrelation of the walkers
+    averaged over walkers.
+    """
+    T = x.shape[0]
+    xc = x - x.mean(0)
+    f = np.fft.rfft(xc, n=2 * T, axis=0)
+    acf = np.fft.irfft(f * np.conj(f), axis=0)[:T].mean(1)
+    if acf[0] <= 0:
+        return float(x.size)
+    acf /= acf[0]
+    tau, k = 1.0, 1
+    while k + 1 < T:
+        pair = acf[k] + acf[k + 1]
+        if pair < 0:
+            break
+        tau += 2 * pair
+        k += 2
+    return float(x.size / tau)
+
+
+def integrate_bridge(
+    model,
+    n_walkers: int | None = None,
+    n_steps: int = SAMPLER["n_steps"],
+    n_prop: int = SAMPLER["n_proposals"],
+    seed: int = 0,
+) -> Evidence:
+    """log p(y | M) by ensemble MCMC + bridge sampling (as R's bridgesampling).
+
+    Draws from the posterior over log variances (and atanh correlations), then
+    a multivariate normal fitted to the first half of the retained draws is the
+    bridge density; the second half and n_prop normal draws give the
+    Meng-Wong estimate, and the halves are swapped and averaged.
+    """
+    d = model.dim
+    if d == 0:
+        val = float(model.log_post(np.zeros((1, 0)))[0])
+        return Evidence(val, 0.0, np.zeros(0), np.zeros(0), np.zeros((1, 0)), 1)
+    rng = np.random.default_rng(seed)
+    W = n_walkers or max(4 * d, 24)
+    W += W % 2
+    lo = np.where(model.is_corr, -CORR_BOUND + 0.01, LOG_VAR_BOUNDS[0] + 0.1)
+    hi = np.where(model.is_corr, CORR_BOUND - 0.01, LOG_VAR_BOUNDS[1] - 0.1)
+
+    # Several optimizer starts: on a flat region (a variance at ~0) the gradient
+    # vanishes and L-BFGS stops there, far below the real peak. Own
+    # forward-difference gradient, kept inside the bounds and evaluated as one
+    # batch (SciPy's version rejects points a rounding error past a bound).
+    def fg(t):
+        t = np.clip(t, lo, hi)
+        h = np.where(t + 1e-5 <= hi, 1e-5, -1e-5)
+        vals = -model.log_post(np.vstack([t, t + np.diag(h)]))
+        if not np.isfinite(vals[0]):
+            return 1e300, np.zeros_like(t)
+        return vals[0], np.nan_to_num((vals[1:] - vals[0]) / h, posinf=1e10, neginf=-1e10)
+
+    res = min(
+        (
+            optimize.minimize(
+                fg,
+                np.where(model.is_corr, 0.0, v),
+                jac=True,
+                method="L-BFGS-B",
+                bounds=list(zip(lo, hi, strict=True)),
+            )
+            for v in (0.0, np.log(0.01), -8.0)
+        ),
+        key=lambda r: r.fun,
+    )
+    init = res.x + 0.1 * rng.normal(size=(W, d))
+    init = np.clip(init, lo + 1e-3, hi - 1e-3)
+    ok = np.isfinite(model.log_post(init))
+    init[~ok] = res.x
+    chain, lps = _stretch_mcmc(
+        model.log_post,
+        init,
+        n_steps,
+        rng,
+        reset_at=(n_steps // 16, n_steps // 8, n_steps // 4, 3 * n_steps // 8),
+    )
+    start = n_steps // 2  # first half is warm-up
+    keep = chain[start:]
+    wmean = lps[start:].mean(0)
+    stuck = int((wmean < np.median(wmean) - (10 + d)).sum())
+    ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
+    draws = keep.reshape(-1, d)
+    # split by time (first/second half of retained steps) so halves are nearly independent
+    T = keep.shape[0]
+    A = keep[: T // 2].reshape(-1, d)
+    lpA = lps[start : start + T // 2].reshape(-1)
+    B = keep[T // 2 :].reshape(-1, d)
+    lpB = lps[start + T // 2 :].reshape(-1)
+
+    def one(fit, use, lp_use):
+        mu = fit.mean(0)
+        cov = np.cov(fit.T).reshape(d, d) + 1e-9 * np.eye(d)
+        Lc = np.linalg.cholesky(cov)
+        logdet = 2 * np.log(np.diag(Lc)).sum()
+
+        def lq(x):
+            z = np.linalg.solve(Lc, (x - mu).T)
+            return -0.5 * (z**2).sum(0) - 0.5 * d * np.log(2 * np.pi) - 0.5 * logdet
+
+        prop = mu + rng.normal(size=(n_prop, d)) @ Lc.T
+        lp_prop = np.concatenate(
+            [model.log_post(c) for c in np.array_split(prop, max(1, n_prop // 2000))]
+        )
+        n1 = len(use) * ess.min() / len(draws)
+        return _bridge(lp_use, lq(use), lp_prop, lq(prop), n1)
+
+    est1 = one(A, B, lpB)
+    est2 = one(B, A, lpA)
+    return Evidence(
+        float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, res.x, draws, W, stuck
+    )
+
+
+def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:
+    """log p(y | reduced) - log p(y | full) from posterior draws of the full model.
+
+    Identity (Meng & Wong 1996; Gelman & Meng 1998; Chen & Shao 1997):
+    c0/c1 = E_1[q0/q1], with q1 the full unnormalized posterior and
+    q0(phi, psi) = reduced unnormalized posterior on its own parameters phi
+    (a subset of the full ones, matched by name) times a normalized density
+    w(psi) on the dropped coordinates, so q0 integrates to p(y | reduced).
+    w is a normal fitted to the dropped coordinates of half the draws; the
+    other half estimates, then the halves swap.
+    """
+    idx = [full.names.index(nm) for nm in reduced.names]
+    dropped = [j for j in range(full.dim) if j not in idx]
+    chunks = np.array_split(np.arange(len(draws)), max(1, len(draws) // 2000))
+    if lq1 is None:
+        lq1 = np.concatenate([full.log_post(draws[c]) for c in chunks])
+    lq0 = np.concatenate([reduced.log_post(draws[c][:, idx]) for c in chunks])
+    half = len(draws) // 2
+    parts = (np.arange(half), np.arange(half, len(draws)))
+    ests = []
+    for fit, use in (parts, parts[::-1]):
+        if dropped:
+            psi = draws[fit][:, dropped]
+            cov = np.atleast_2d(np.cov(psi.T)) + 1e-9 * np.eye(len(dropped))
+            lw = multivariate_normal(psi.mean(0), cov).logpdf(draws[use][:, dropped])
+        else:
+            lw = 0.0
+        lr = lq0[use] + lw - lq1[use]
+        ests.append(float(logsumexp(lr) - np.log(len(lr))))
+    return float(np.mean(ests))
+
+
+# ---------------------------------------------------------------------------
+# Posterior summaries (equal-weight draws)
+
+
+def consistency(model: Model, draws: np.ndarray, k: int) -> np.ndarray:
+    """Draws of C_k: share of a person's pattern energy that is shared (noise metric).
+
+    C = E[beta' Sigma^-1 beta] / (E[beta' Sigma^-1 beta] + p h_k), with beta the
+    population pattern of slope k and h_k the variance of subject deviations.
+    When neither a shared nor an individual pattern is present, C reflects its
+    prior and the interval covers most of 0-1.
+    """
+    mom = model.solve(draws, moments=True)
+    pa = list(model.a).index(k)
+    hk = np.exp(draws[:, model.names.index(f"h{k}")])
+    mu = mom["mu_pop"][:, pa, :]
+    v = mom["var_pop"][:, pa, pa]
+    n, p = model.stats.n_eff, model.p
+    Qinv_mu = np.linalg.solve(mom["quad"], mu[..., None])[..., 0]
+    energy = n * np.einsum("np,np->n", mu, Qinv_mu) + v * p  # E[beta' Sigma^-1 beta]
+    return energy / (energy + hk * p)
+
+
+def pattern_similarity(model: Model, draws: np.ndarray, n_sim: int = 4000, seed: int = 0):
+    """Draws of the population similarity of every pair of slope patterns.
+
+    Cosine in the noise-covariance metric, beta_j' Sigma^-1 beta_k / (|beta_j| |beta_k|),
+    from the posterior mean patterns, the K x K posterior row covariance and
+    E[Sigma]. Interval away from 0 = overlap; values are pulled toward 0, so a
+    value below 1 does not rule out a shared component. Returns {(j, k): draws}.
+    """
+    mom = model.solve(draws, moments=True)
+    n, p = model.stats.n_eff, model.p
+    slopes = [int(k) for k in model.a if k < model.stats.K]
+    rows = slice(0, len(slopes))
+    M = mom["mu_pop"][:, rows].mean(0)
+    V = mom["var_pop"][:, rows, rows].mean(0)
+    Sig = mom["quad"].mean(0) / (n - p - 1)
+    # Work in whitened coordinates: u = beta L^-T with Sigma = L L'.
+    Lc = np.linalg.cholesky(Sig)
+    Mw = np.linalg.solve(Lc, M.T).T
+    rng = np.random.default_rng(seed)
+    U = Mw + np.einsum(
+        "ij,njp->nip", np.linalg.cholesky(V), rng.normal(size=(n_sim, len(slopes), p))
+    )
+    U /= np.linalg.norm(U, axis=2, keepdims=True)
+    out = {}
+    for a in range(len(slopes)):
+        for b in range(a + 1, len(slopes)):
+            out[(slopes[a], slopes[b])] = np.einsum("np,np->n", U[:, a], U[:, b])
+    return out
+
+
+def within_similarity(model: Model, draws: np.ndarray, pair) -> tuple[np.ndarray, np.ndarray]:
+    """Draws of within-person similarity of two slopes and of their deviation correlation.
+
+    A person's pattern is population + deviation, deviations ~ MN(0, H, Sigma).
+    Expected noise-metric inner products, per hyperparameter draw:
+        E[b_j' Sigma^-1 b_k] = n mu_j' Q^-1 mu_k + p V_jk   (population part)
+                               + p H_jk                      (deviation part)
+    similarity = E[inner_jk] / sqrt(E[inner_jj] E[inner_kk]). Needs correlated
+    deviations (``corr_sub``) and a subject term for both slopes.
+    """
+    mom = model.solve(draws, moments=True)
+    n, p = model.stats.n_eff, model.p
+    ia = [list(model.a).index(k) for k in pair]
+    ib = [list(model.b).index(k) for k in pair]
+    mu = mom["mu_pop"][:, ia]
+    Qinv_mu = np.linalg.solve(mom["quad"][:, None], mu[..., None])[..., 0]
+    inner = n * np.einsum("nip,njp->nij", mu, Qinv_mu) + p * mom["var_pop"][:, ia][:, :, ia]
+    dsub = np.exp(draws)[:, model.bh][:, ib]
+    H = np.einsum("ni,nj->nij", np.sqrt(dsub), np.sqrt(dsub))
+    ws = model.corr_chol(draws)
+    R = np.einsum("nik,njk->nij", ws, ws)[:, ib][:, :, ib]
+    inner = inner + p * H * R
+    sim = inner[:, 0, 1] / np.sqrt(inner[:, 0, 0] * inner[:, 1, 1])
+    return sim, R[:, 0, 1]
+
+
+# ---------------------------------------------------------------------------
+# Design and noise scaling
+
+
+def residual_basis(codes: np.ndarray) -> np.ndarray:
+    """Condition basis orthogonal to the theory (C x (C - K - 1)).
+
+    Orthogonal complement of [1, codes] over conditions, every condition
+    weighted equally, scaled so that the mean over conditions of each squared
+    column is 1. Built from the full theory and fixed across model comparisons.
+    """
+    C = codes.shape[0]
+    A = np.column_stack([np.ones(C), codes])
+    q, _ = np.linalg.qr(A, mode="complete")
+    return q[:, A.shape[1] :] * np.sqrt(C)
+
+
+def normalize(A, B, Cs, n, iters: int = 20):
+    """Scalar per-subject noise normalization for one time bin.
+
+    A (S,m,m), B (S,m,p), Cs (S,p,p). Returns normalized B, Cs and sigma_s.
+    sigma_s^2 = tr(Sigma_pool^-1 R_s) / (p df_s) with R_s the residual SSCP of
+    the subject's own unregularized fit; sigma_s has geometric mean 1.
+    """
+    S, m, p = B.shape
+    R = Cs - np.einsum("smp,smq->spq", B, np.linalg.pinv(A) @ B)
+    df = np.asarray(n) - 1 - np.array([np.linalg.matrix_rank(a) for a in A])
+    sig2 = np.ones(S)
+    if S > 1:
+        for _ in range(iters):
+            pool = np.einsum("s,spq->pq", 1 / sig2, R) / df.sum()
+            pinv = np.linalg.inv(pool)
+            sig2 = np.einsum("pq,sqp->s", pinv, R) / (p * df)
+            sig2 /= np.exp(np.mean(np.log(sig2)))  # geometric mean 1
+    s = np.sqrt(sig2)
+    return B / s[:, None, None], Cs / sig2[:, None, None], s
+
+
+def pooled_noise_sd(A, B, Cs, n) -> float:
+    """Pooled residual noise SD (RMS over channels) of the subjects' own fits."""
+    R = Cs - np.einsum("smp,smq->spq", B, np.linalg.pinv(A) @ B)
+    df = (np.asarray(n) - 1 - np.array([np.linalg.matrix_rank(a) for a in A])).sum()
+    return float(np.sqrt(np.trace(R.sum(0) / df) / B.shape[2]))
