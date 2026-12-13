@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 
 import mne
 import pandas as pd
 
-from .metadata import IDENTITY_COLUMNS, merge_artifact_metadata, normalize_identity
+from .._provenance import fingerprint, fingerprint_files
+from .metadata import (
+    IDENTITY_COLUMNS,
+    assign_metadata_variables,
+    merge_artifact_metadata,
+    normalize_identity,
+)
 from .trials import SubjectTypes, read_trial_table, schema_from_entries
 
 DATASET_SCHEMA_VERSION = 3
@@ -240,6 +247,44 @@ def load_subject_metadata(root: str | Path, subject_index: str | int) -> pd.Data
 
     paths = subject_paths(root, subject_index)
     return merge_artifacts(load_subject_trials(root, subject_index), paths["artifacts_path"])
+
+
+def subject_input_fingerprint(
+    root: Path,
+    manifest: pd.DataFrame,
+    subject: str,
+    metadata_variables: Mapping[str, Callable[[pd.DataFrame], object]],
+) -> str:
+    """Fingerprint one subject's analysis input.
+
+    Covers the subject's manifest fingerprints, the size and modification time
+    of its files, and the values of the registered metadata variables, so a
+    subject is refit when its data or a ``transform_metadata()`` result change.
+    """
+
+    row = manifest.loc[manifest["subject_index"].astype(str).eq(subject)].iloc[0]
+    paths = [
+        path for path in subject_paths(root, subject).values() if path is not None and path.exists()
+    ]
+    variables = None
+    if metadata_variables:
+        metadata = load_subject_metadata(root, subject)
+        metadata = assign_metadata_variables(metadata, metadata_variables)
+        names = list(metadata_variables)
+        table = metadata.loc[:, names]
+        variables = {
+            "columns": names,
+            "dtypes": [str(table[name].dtype) for name in names],
+            "values": table.to_json(orient="split", date_format="iso", double_precision=15),
+        }
+    return fingerprint(
+        {
+            "manifest_input": row["input_fingerprint"],
+            "manifest_pipeline": row["pipeline_fingerprint"],
+            "files": fingerprint_files(paths, root=root),
+            "metadata_variables": variables,
+        }
+    )
 
 
 def merge_artifacts(trials: pd.DataFrame, artifacts_path: Path | None) -> pd.DataFrame:

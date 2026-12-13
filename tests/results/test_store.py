@@ -33,8 +33,12 @@ def test_subject_state_transitions_delete_stale_rows_atomically(tmp_path):
     with duckdb.connect(str(path), read_only=True) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scores").fetchone()[0] == 0
 
-    mark_failed(path, "001", "input-1", "synthetic failure")
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("INSERT INTO scores VALUES ('001', 2.0)")
+    mark_failed(path, "001", "input-1", "synthetic failure", subject_tables=("scores",))
     assert subject_state(path) == {"001": ("failed", "input-1")}
+    with duckdb.connect(str(path), read_only=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scores").fetchone()[0] == 0
 
 
 def test_fixed_result_columns_require_exact_order():
