@@ -188,6 +188,7 @@ class EncodingPipeline(ModelPipeline):
         prior: Mapping[str, object] | None = None,
         bf_tests: Sequence[str] | None = None,
         bf_method: str = "draws",
+        n_steps: int = 2000,
         file: str | Path,
         recompute: str = "changed",
         seed: int | None = None,
@@ -207,7 +208,8 @@ class EncodingPipeline(ModelPipeline):
         ``"random"``, ``"individual"``, ``"random_correlation"`` and
         ``"population_correlation"``; ``bf_method`` is
         ``"draws"`` (from the full model's posterior) or ``"bridge"`` (fit each
-        reduced model).
+        reduced model). ``n_steps`` is the number of sampler steps per fit, the
+        first half warm-up (as ``iter`` in brms).
 
         The fit is one unit written in one transaction. ``recompute="changed"``
         reuses an existing result with the same settings and data and refits
@@ -251,14 +253,22 @@ class EncodingPipeline(ModelPipeline):
                 "least two components: write them as (a + b | subject), not '||'."
             )
         _validate_bf_method(bf_method)
-        _warn_correlation_bfs(tests, bf_method, len(parsed.components))
+        n_steps = _validate_n_steps(n_steps)
+        _warn_correlation_bfs(tests, bf_method)
+        n_correlated = max(
+            len(parsed.random) if correlated else 0,
+            len(parsed.components) if isinstance(priors.get("population_correlation"), LKJ) else 0,
+        )
+        _warn_complex_model(n_correlated, n_steps)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
         path = result_path(file)
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
-        config = self._slope_config("hierarchical_slopes", parsed, priors, tests, bf_method, seed)
+        config = self._slope_config(
+            "hierarchical_slopes", parsed, priors, tests, bf_method, seed, n_steps=n_steps
+        )
         analysis_fingerprint, _reset = check_analysis_settings(path, existing, config, recompute)
 
         included = self._included_subjects()
@@ -285,6 +295,7 @@ class EncodingPipeline(ModelPipeline):
             priors=priors,
             bf_tests=tests,
             bf_method=bf_method,
+            n_steps=n_steps,
         )
         K = len(parsed.components)
         transforms = [design_transform(K, scale, conditions, s.conditions) for s in stats]
@@ -588,7 +599,9 @@ class EncodingPipeline(ModelPipeline):
     def _base_config(self, analysis: str, seed: int) -> dict:
         return {**self._common_config(), "analysis": analysis, "seed": seed}
 
-    def _slope_config(self, analysis, parsed, priors, tests, bf_method, seed) -> dict:
+    def _slope_config(
+        self, analysis, parsed, priors, tests, bf_method, seed, n_steps=SAMPLER["n_steps"]
+    ) -> dict:
         config = self._base_config(analysis, seed)
         config.update(
             {
@@ -599,6 +612,7 @@ class EncodingPipeline(ModelPipeline):
                 "bf_method": bf_method,
                 "sampler": {
                     **_sampler_config(),
+                    "n_steps": n_steps,
                     "bf_draws": _BF_DRAWS,
                     "summary_draws": _SUMMARY_DRAWS,
                 },
@@ -670,7 +684,6 @@ def _prior_config(priors: dict) -> dict:
 def _sampler_config() -> dict:
     return {
         **SAMPLER,
-        "steps": "max(min_steps, steps_per_parameter x parameters)",
         "walkers": "max(4 x parameters, 24)",
         "warm_up": "first half of the steps",
         "optimizer_starts": 3,
@@ -689,23 +702,37 @@ def _validate_bf_tests(bf_tests, allowed: set[str], function: str) -> tuple[str,
     return tests
 
 
-def _warn_correlation_bfs(tests: Sequence[str], bf_method: str, n_components: int) -> None:
-    """Warn where correlation BFs are known to be imprecise."""
-    if not {"random_correlation", "population_correlation"} & set(tests):
-        return
-    if bf_method == "draws":
+def _warn_correlation_bfs(tests: Sequence[str], bf_method: str) -> None:
+    """Warn that correlation BFs from draws are imprecise."""
+    if {"random_correlation", "population_correlation"} & set(tests) and bf_method == "draws":
         warnings.warn(
             "Correlation BFs from bf_method='draws' can overstate the evidence for a "
             "correlation; use bf_method='bridge' for values you report.",
             stacklevel=3,
         )
-    if n_components > 3:
+
+
+# Above this many correlated components (deviations with '|', or population
+# patterns with an lkj() prior), 2000 steps did not always settle the
+# correlations in a check on real EEG data.
+_SIMPLE_CORRELATED = 3
+
+
+def _warn_complex_model(n_correlated: int, n_steps: int) -> None:
+    """Warn that the sampler may need more steps for many correlated components."""
+    if n_correlated > _SIMPLE_CORRELATED:
         warnings.warn(
-            f"With {n_components} components, the sampler may not settle on the "
-            "correlations: correlation BFs and intervals can be off, also with "
-            "bf_method='bridge'.",
+            f"With {n_correlated} correlated components, n_steps={n_steps} may not be "
+            "enough for the correlations to settle; compare with a fit with a larger "
+            "n_steps.",
             stacklevel=3,
         )
+
+
+def _validate_n_steps(n_steps) -> int:
+    if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)) or n_steps < 100:
+        raise ValueError("n_steps must be an integer of at least 100.")
+    return int(n_steps)
 
 
 def _validate_bf_method(bf_method: str) -> None:

@@ -18,7 +18,7 @@ from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, logno
 from mveeg.encoding._engine import residual_basis
 from mveeg.encoding._expression import assign_folds, expression_filters
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
-from mveeg.encoding._pipeline import _prior_config, _warn_correlation_bfs
+from mveeg.encoding._pipeline import _prior_config, _warn_complex_model, _warn_correlation_bfs
 from mveeg.encoding._prepare import build_design, parse_formula
 from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
 from mveeg.encoding._slopes import (
@@ -220,19 +220,16 @@ def test_correlation_bfs_for_every_pair_of_three_components():
     assert pairs["population_correlation", "b", "c"] > 2
 
 
-def test_correlation_bfs_warn_with_draws_and_more_than_three_components():
+def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
-        _warn_correlation_bfs(["random_correlation"], "draws", 2)
-    with pytest.warns(UserWarning, match="With 4 components") as record:
-        _warn_correlation_bfs(["population_correlation"], "bridge", 4)
-    assert len(record) == 1
-    with pytest.warns(UserWarning) as record:
-        _warn_correlation_bfs(["random_correlation"], "draws", 5)
-    assert len(record) == 2
+        _warn_correlation_bfs(["random_correlation"], "draws")
+    with pytest.warns(UserWarning, match="With 4 correlated components, n_steps=2000"):
+        _warn_complex_model(4, 2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        _warn_correlation_bfs(["random_correlation"], "bridge", 3)
-        _warn_correlation_bfs(["population", "random"], "draws", 5)
+        _warn_correlation_bfs(["population_correlation"], "bridge")
+        _warn_correlation_bfs(["population", "random"], "draws")
+        _warn_complex_model(3, 2000)
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +447,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["min_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
+    assert config["sampler"]["n_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
@@ -725,6 +722,8 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
+        ({"n_steps": 50}, "n_steps must be an integer"),
+        ({"n_steps": 1500.0}, "n_steps must be an integer"),
         (
             {
                 "bf_tests": ["population_correlation"],
@@ -758,6 +757,13 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_hierarchical_slopes(**arguments, n_steps=1000)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        config = json.loads(
+            connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
+        )
+    assert config["sampler"]["n_steps"] == 2000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)

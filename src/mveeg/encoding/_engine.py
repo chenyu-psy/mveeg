@@ -43,19 +43,9 @@ CORR_BOUND = 4.0
 # Internal integrator settings (recorded in the analysis configuration).
 SAMPLER = {
     "method": "ensemble_differential_evolution_bridge",
-    "min_steps": 1000,
-    "steps_per_parameter": 100,
+    "n_steps": 1000,
     "n_proposals": 5000,
 }
-
-
-def default_steps(dim: int) -> int:
-    """Sampler steps for a model with ``dim`` sampled parameters.
-
-    Correlated subject deviations of four or five components (20-30
-    parameters) need 2000-3000 steps before the correlations settle.
-    """
-    return max(SAMPLER["min_steps"], SAMPLER["steps_per_parameter"] * dim)
 
 
 @dataclass
@@ -590,7 +580,7 @@ def _sample(model, rng, n_walkers, n_steps):
     return chain, lps, W
 
 
-def posterior_draws(model, n_steps: int | None = None, seed: int = 0) -> np.ndarray:
+def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
     """Posterior draws of the sampled parameters, without the marginal likelihood.
 
     The same sampler as ``integrate_bridge``; the first half of the steps is
@@ -598,7 +588,6 @@ def posterior_draws(model, n_steps: int | None = None, seed: int = 0) -> np.ndar
     """
     if model.dim == 0:
         return np.zeros((1, 0))
-    n_steps = n_steps or default_steps(model.dim)
     chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
     return chain[n_steps // 2 :].reshape(-1, model.dim)
 
@@ -606,7 +595,7 @@ def posterior_draws(model, n_steps: int | None = None, seed: int = 0) -> np.ndar
 def integrate_bridge(
     model,
     n_walkers: int | None = None,
-    n_steps: int | None = None,
+    n_steps: int = SAMPLER["n_steps"],
     n_prop: int = SAMPLER["n_proposals"],
     seed: int = 0,
 ) -> Evidence:
@@ -621,7 +610,6 @@ def integrate_bridge(
     if d == 0:
         val = float(model.log_post(np.zeros((1, 0)))[0])
         return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
-    n_steps = n_steps or default_steps(d)
     rng = np.random.default_rng(seed)
     chain, lps, W = _sample(model, rng, n_walkers, n_steps)
     start = n_steps // 2  # first half is warm-up

@@ -46,6 +46,7 @@ pipeline.estimate_hierarchical_slopes(
     prior=None,
     bf_tests=["population", "random", "individual"],
     bf_method="draws",
+    n_steps=2000,
     file="results/slopes.duckdb",
     recompute="changed",
     seed=None,
@@ -100,9 +101,12 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
-followed by bridge sampling, the same for every fit. Its settings (100 steps
-per sampled parameter and at least 1000, 5000 bridge proposals, three optimizer
-starts) are internal and recorded in `analysis.config`.
+followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
+(default 2000, the first half warm-up) is the number of sampler steps of every
+fit in a bin, including the reduced models of `bf_method="bridge"`; it plays the
+role of `iter` in brms. Subject fits use 1000 steps. The other settings (5000
+bridge proposals, three optimizer starts) are internal, and all are recorded in
+`analysis.config`.
 
 ### Pooling
 
@@ -329,15 +333,16 @@ with `"draws"` their exact value is imprecise; use `"bridge"` when exact
 values matter. Only the models the requested tests need are fitted.
 
 Correlation BFs (`random_correlation`, `population_correlation`) need care,
-and both cases below give a warning:
+and both cases below give a warning (the second whatever BFs are requested):
 
 - With `"draws"` they can overstate the evidence for a correlation. In EEG
   data with 80 subjects and five components, a pair whose bridge log BF was
   0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
-- With more than three components, the sampler may not settle on the
-  correlations within its fixed run length, so their intervals can be too
-  narrow and their BFs off, with either method (bridge by about 0.3 log
-  units in that example).
+- With more than three correlated components (deviations with `|`, or
+  population patterns with an `lkj()` prior), `n_steps=2000` may not be
+  enough for the correlations to settle. The cutoff comes from a check on
+  real EEG data, not from a rule. Refit with a larger `n_steps` and compare
+  the correlation intervals.
 
 ## Consistency and similarity (hierarchical)
 
@@ -570,7 +575,7 @@ keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
 For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
-`bf_method`, `condition`, CV, `generalization`, trial selection, epoch
+`bf_method`, `n_steps`, `condition`, CV, `generalization`, trial selection, epoch
 preparation or seed) raise an error unless
 `recompute="all"` or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.

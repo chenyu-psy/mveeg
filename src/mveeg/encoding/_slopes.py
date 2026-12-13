@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from ._engine import (
+    SAMPLER,
     BinStats,
     FixedCorr,
     Model,
@@ -53,6 +54,7 @@ class FitSettings:
     priors: dict[str, LogNormal | LKJ | Constant]
     bf_tests: tuple[str, ...]
     bf_method: str
+    n_steps: int = SAMPLER["n_steps"]
 
     @property
     def size_classes(self) -> dict[str, str]:
@@ -147,7 +149,7 @@ def fit_bin(
     stats = BinStats(A, Bn, Cn.sum(0), int((np.asarray(n) - 1).sum()), K)
     spec = _full_spec(settings, noise)
     full = Model(stats, spec)
-    evidence = integrate_bridge(full, seed=seed)
+    evidence = integrate_bridge(full, n_steps=settings.n_steps, seed=seed)
     draws = evidence.draws
     bf_draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
     summary_draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
@@ -247,7 +249,7 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             if settings.bf_method == "draws":
                 cache[key] = nested_log_bf(full, draws, model, lq1)
             else:
-                ev = integrate_bridge(model, seed=bin_seed(seed, key))
+                ev = integrate_bridge(model, n_steps=settings.n_steps, seed=bin_seed(seed, key))
                 cache[key] = ev.log_ml - evidence.log_ml
         return cache[key]
 
@@ -281,7 +283,9 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             lq = perm.log_post(dp)
             ok = np.isfinite(lq)  # draws outside the reordered truncation box
             return -nested_log_bf(perm, dp[ok], reduced, lq[ok])
-        ev = integrate_bridge(reduced, seed=bin_seed(seed, f"{key[prefix]}{a}{b}"))
+        ev = integrate_bridge(
+            reduced, n_steps=settings.n_steps, seed=bin_seed(seed, f"{key[prefix]}{a}{b}")
+        )
         return evidence.log_ml - ev.log_ml
 
     pairs = {
