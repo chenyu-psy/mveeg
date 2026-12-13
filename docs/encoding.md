@@ -275,12 +275,14 @@ keeps all its terms.
 | `population` | M11 vs M01 | Is there a pattern shared by the population? |
 | `random` | M11 vs M10 | Do people differ from the shared pattern (BF for the SD of subject deviations)? |
 | `individual` | M01 vs M00 | Do people have patterns at all, shared or not? |
-| `random_correlation` | free vs 0 | Are two components' deviations correlated across people (`\|` only)? |
+| `random_correlation` | free vs 0 | Do people's deviations from two population patterns correlate (`\|` only)? |
 
 `random` and `individual` are computed for components with subject
 deviations and need a subject term. `random_correlation` tests one pair at a
 time with the other correlations free, and needs `|` with at least two
-components in the subject term.
+components in the subject term. It tests the deviation correlation (see
+[Consistency and similarity](#consistency-and-similarity-hierarchical)), not
+within-person similarity, which has no BF.
 
 **Reading `population` next to `individual`.** `population` asks whether the
 average person shows the pattern; `individual` asks whether people show
@@ -324,8 +326,9 @@ for every component and bin, without a cut-off; when neither a shared nor an
 individual pattern is present the interval covers most of 0-1 and is
 uninformative.
 
-**Similarity** (`similarity_population`) compares two components' patterns
-by their cosine in the noise metric:
+**Similarity** (`similarity_population`) compares two components'
+topographies by their cosine in the noise metric. It describes overlap and
+sign at the scalp, not whether two codes share a process:
 
 - `population`: similarity of the two population patterns. Read it as overlap
   (interval away from 0; negative means the same electrodes with opposite
@@ -335,10 +338,24 @@ by their cosine in the noise metric:
   in `patterns_population` blend the components, so read overlap from this
   measure rather than by comparing those patterns.
 - `within_person` (`|` only): expected similarity of the two patterns within
-  one person, population plus deviations.
-- `random_correlation` (`|` only): the correlation of the two components'
-  subject deviations across people, the posterior of the parameter tested by
-  the `random_correlation` BF.
+  one person, population plus deviations. It mixes `population` similarity
+  and `random_correlation`, and has no BF.
+- `random_correlation` (`|` only): the correlation across people of their
+  deviations from the two population patterns, the parameter tested by the
+  `random_correlation` BF.
+
+**Reading `random_correlation`.** Like lme4's random-slope correlation, it is
+a between-person correlation: at each electrode, the correlation across
+people of their deviations from the population slopes of A and of B, pooled
+over electrodes. With one electrode it would ask whether people with a
+stronger-than-average effect of A also show a stronger-than-average effect of
+B. With many electrodes it mixes individual differences with topography. If
+people differ only in overall strength (a person shows both patterns 20% more
+strongly), their deviations are 0.2 times each population pattern; when the
+two population patterns have opposite signs at the same electrodes, the
+correlation is negative although the strengths go together. Read it with
+`population` similarity. With few subjects (5-20) its LKJ prior pulls it
+toward 0, so its BF is usually weak.
 
 ## The two functions
 
