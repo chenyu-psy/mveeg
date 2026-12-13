@@ -210,6 +210,8 @@ def _full_spec(settings: FitSettings, noise: float) -> ModelSpec:
         kwargs.update(r_random=random.median / noise, sd_random=float(np.log(random.factor)))
         if settings.correlated and len(settings.random) > 1:
             kwargs.update(corr_sub=True, lkj_eta=priors["random_correlation"].eta)
+    if "population_correlation" in priors:
+        kwargs.update(corr_pop=True, lkj_eta_pop=priors["population_correlation"].eta)
     if has_condition:
         condition = priors["condition"]
         kwargs.update(
@@ -354,16 +356,21 @@ def _diagnostics(full: Model, evidence, settings: FitSettings) -> list[dict]:
                 "half_split": float(evidence.half_split),
             }
         )
-    if len(full.cs_idx):
-        steps, walkers, dim = chain.shape
-        w = full.corr_chol(chain.reshape(-1, dim))
+    steps, walkers, dim = chain.shape
+    for cls, idx, chol, ids in (
+        ("random_correlation", full.cs_idx, full.corr_chol, settings.random),
+        ("population_correlation", full.ps_idx, full.pop_corr_chol, settings.components),
+    ):
+        if not len(idx):
+            continue
+        w = chol(chain.reshape(-1, dim))
         R = (w @ w.transpose(0, 2, 1)).reshape(steps, walkers, *w.shape[1:])
-        ids = [c for c in settings.components if c in settings.random]
+        ids = [c for c in settings.components if c in ids]
         for i in range(len(ids)):
             for j in range(i + 1, len(ids)):
                 rows.append(
                     {
-                        "parameter": f"random_correlation[{ids[i]},{ids[j]}]",
+                        "parameter": f"{cls}[{ids[i]},{ids[j]}]",
                         "effective_draws": ess_1d(R[:, :, i, j]),
                         "half_split": float(evidence.half_split),
                     }
@@ -519,7 +526,7 @@ def _similarity(full: Model, draws, settings: FitSettings, seed: int) -> list[di
         ids = [k for k, c in enumerate(comps) if c in settings.random]
         for i, a in enumerate(ids):
             for b in ids[i + 1 :]:
-                sim, corr = within_draws(full, draws, (a, b))
+                sim, corr = within_draws(full, draws, (a, b), seed=bin_seed(seed, f"within{a}{b}"))
                 pair = {"component_a": comps[a], "component_b": comps[b]}
                 rows.append({**pair, "measure": "within_person", **_interval_row(sim)})
                 rows.append({**pair, "measure": "random_correlation", **_interval_row(corr)})

@@ -19,8 +19,11 @@ from mveeg.encoding._engine import (
     permuted_order,
     permuted_spec,
     permuted_stats,
+    posterior_draws,
     residual_basis,
+    within_similarity,
 )
+from mveeg.encoding._engine import pattern_similarity as population_similarity
 
 
 def _stats(Ys, Ls, K):
@@ -32,12 +35,13 @@ def _stats(Ys, Ls, K):
     return BinStats(A, B, C, sum(len(y) - 1 for y in Ys), K), Ys, Ls
 
 
-def _covariance(model, Ls, var, H=None):
+def _covariance(model, Ls, var, H=None, G=None):
     """Dense N x N trial covariance (in noise units) implied by the variances."""
     ns = len(Ls[0])
     V = np.eye(len(Ls) * ns)
     U_pop = np.vstack(Ls)[:, model.a]
-    V += U_pop @ np.diag(var[model.ah]) @ U_pop.T
+    G = np.diag(var[model.ah]) if G is None else G
+    V += U_pop @ G @ U_pop.T
     H = np.diag(var[model.bh]) if H is None else H
     for s, x in enumerate(Ls):
         block = slice(s * ns, (s + 1) * ns)
@@ -46,9 +50,9 @@ def _covariance(model, Ls, var, H=None):
     return V
 
 
-def _dense(model, Ls, Ys, var, H=None):
+def _dense(model, Ls, Ys, var, H=None, G=None):
     """log p(y | theta) from the dense N x N covariance."""
-    V = _covariance(model, Ls, var, H)
+    V = _covariance(model, Ls, var, H, G)
     N = len(V)
     Y = np.vstack(Ys)
     n_eff = N - len(Ls)
@@ -148,6 +152,37 @@ def test_correlated_deviations_match_dense_covariance():
     H = np.diag(sd**2)
     H[:3, :3] = np.diag(sd[:3]) @ (w @ w.T) @ np.diag(sd[:3])
     assert model.solve(theta[None])[0] == pytest.approx(_dense(model, Ls, Ys, var, H), abs=1e-8)
+
+
+def test_population_correlation_matches_dense_covariance():
+    rng = np.random.default_rng(12)
+    S, ns, p, K, Cr = 3, 10, 2, 3, 2
+    st, Ys, Ls = _stats(
+        [rng.normal(size=(ns, p)) for _ in range(S)],
+        [rng.normal(size=(ns, K + Cr)) for _ in range(S)],
+        K,
+    )
+    spec = ModelSpec((True,) * 3, (True, False, True), corr_sub=True, corr_pop=True)
+    model = Model(st, spec)
+    theta = rng.normal(size=model.dim) - 1
+    theta[model.cs_idx] = [0.5]
+    theta[model.ps_idx] = [-0.6, 0.3, 0.8]
+    var = np.exp(theta)
+    w = model.pop_corr_chol(theta[None])[0]
+    sd = np.sqrt(var[model.ah])
+    G = np.diag(sd**2)
+    G[:3, :3] = np.diag(sd[:3]) @ (w @ w.T) @ np.diag(sd[:3])
+    ws = model.corr_chol(theta[None])[0]
+    sd = np.sqrt(var[model.bh])
+    H = np.diag(sd**2)
+    H[:2, :2] = np.diag(sd[:2]) @ (ws @ ws.T) @ np.diag(sd[:2])
+    assert model.solve(theta[None])[0] == pytest.approx(_dense(model, Ls, Ys, var, H, G), abs=1e-8)
+    # Zero partial correlations give the model with independent population patterns.
+    theta[model.ps_idx] = 0
+    independent = Model(st, ModelSpec((True,) * 3, (True, False, True), corr_sub=True))
+    assert model.solve(theta[None])[0] == pytest.approx(
+        independent.solve(np.delete(theta, model.ps_idx)[None])[0], abs=1e-10
+    )
 
 
 def _absent_random_slope(seed):
@@ -268,18 +303,68 @@ def test_reordering_with_subject_deviations_on_a_subset_of_slopes():
         [rng.normal(size=(12, 6)) for _ in range(4)],
         4,
     )
-    spec = ModelSpec((True,) * 4, (True, False, True, True), corr_sub=True)
+    spec = ModelSpec((True,) * 4, (True, False, True, True), corr_sub=True, corr_pop=True)
     full = Model(st, spec)
     order = permuted_order(4, 2, 3)
     perm = Model(permuted_stats(st, order), permuted_spec(spec, order))
     theta = rng.normal(size=(5, full.dim)) - 1
     theta[:, full.cs_idx] = rng.uniform(-1, 1, size=(5, 3))
+    theta[:, full.ps_idx] = rng.uniform(-1, 1, size=(5, 6))
     mapped = permute_draws(full, perm, theta, order)
     np.testing.assert_allclose(perm.solve(mapped), full.solve(theta), atol=1e-8)
-    # With the pair first, "y10" is the plain correlation of slopes 2 and 3.
+    # With the pair first, "y10" and "z10" are the plain correlations of slopes 2 and 3.
     w = full.corr_chol(theta)
     r23 = (w @ w.transpose(0, 2, 1))[:, 1, 2]
     np.testing.assert_allclose(np.tanh(mapped[:, perm.names.index("y10")]), r23, atol=1e-10)
+    w = full.pop_corr_chol(theta)
+    r23 = (w @ w.transpose(0, 2, 1))[:, 2, 3]
+    np.testing.assert_allclose(np.tanh(mapped[:, perm.names.index("z10")]), r23, atol=1e-10)
+
+
+def _two_codes(seed, S, d, c, rho, n=500, p=28, r=0.5, dev=0.7):
+    """Statistics of S subjects with two correlated codes in white noise.
+
+    Population patterns of noise-metric size d and cosine c; subject deviations
+    of size dev * d with correlation rho.
+    """
+    rng = np.random.default_rng(seed)
+    basis = np.linalg.qr(rng.normal(size=(p, 2)))[0].T
+    pop = d * np.stack([basis[0], c * basis[0] + np.sqrt(1 - c**2) * basis[1]])
+    Lh = dev * d / np.sqrt(p) * np.linalg.cholesky([[1, rho], [rho, 1]])
+    Ys, Ls = [], []
+    for _ in range(S):
+        x = rng.multivariate_normal([0, 0], [[1, r], [r, 1]], size=n)
+        x = (x - x.mean(0)) / x.std(0)
+        Ys.append(x @ (pop + Lh @ rng.normal(size=(2, p))) + rng.normal(size=(n, p)))
+        Ls.append(x)
+    return _stats(Ys, Ls, 2)[0]
+
+
+def _similarity_intervals(st, corr_pop):
+    spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=corr_pop)
+    model = Model(st, spec)
+    draws = posterior_draws(model, seed=1)[::10]
+    pop = population_similarity(model, draws, seed=2)[(0, 1)]
+    within, _ = within_similarity(model, draws, (0, 1), seed=3)
+    return np.percentile(pop, [2.5, 97.5]), np.percentile(within, [2.5, 97.5])
+
+
+def test_population_similarity_covers_truth_with_three_subjects():
+    # Weak overlapping patterns: independent pattern priors pull the cosine to 0
+    # (prior SD 1 / sqrt(p)); the LKJ population correlation removes that pull.
+    st = _two_codes(1, S=3, d=0.2, c=-0.6, rho=0.0)
+    (lo, hi), _ = _similarity_intervals(st, corr_pop=True)
+    assert lo < -0.6 < hi
+    (lo, _hi), _ = _similarity_intervals(st, corr_pop=False)
+    assert lo > -0.6
+
+
+def test_within_person_similarity_covers_truth_with_strong_signal():
+    st = _two_codes(0, S=5, d=0.8, c=-0.4, rho=-0.5)
+    truth = (-0.4 + 0.7**2 * -0.5) / (1 + 0.7**2)
+    (lo, hi), (wlo, whi) = _similarity_intervals(st, corr_pop=True)
+    assert lo < -0.4 < hi
+    assert wlo < truth < whi
 
 
 def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():

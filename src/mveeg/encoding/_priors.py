@@ -29,7 +29,7 @@ class LogNormal:
 
 @dataclass(frozen=True)
 class LKJ:
-    """LKJ prior on the correlation of subject deviations."""
+    """LKJ prior on a correlation matrix (subject deviations or population patterns)."""
 
     eta: float
 
@@ -60,7 +60,7 @@ def lognormal(*, median: float = 0.5, factor: float = 10.0) -> LogNormal:
 
 
 def lkj(eta: float = 1.0) -> LKJ:
-    """LKJ(eta) prior on the correlation matrix of subject deviations.
+    """LKJ(eta) prior on a correlation matrix of slope patterns.
 
     ``eta=1`` is uniform over correlation matrices; larger values favor
     correlations near 0.

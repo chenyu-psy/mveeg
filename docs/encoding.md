@@ -217,6 +217,7 @@ prior = {
     "random": lognormal(median=0.5, factor=10),              # SD of subject deviations
     "condition": lognormal(median=0.5, factor=10),           # condition patterns
     "random_correlation": lkj(1),                            # correlation of deviations
+    "population_correlation": lkj(1),                        # correlation of population patterns
 }
 ```
 
@@ -226,6 +227,11 @@ on the log scale (with `factor=10`, 68% of the prior lies between 0.05 and
 log(0.5) = -0.69 and log(10) = 2.30. µV are converted to each fit's units with
 the pooled noise SD of the bin. `lkj(1)` is uniform over correlation
 matrices; larger `eta` favors correlations near 0.
+
+`population_correlation` (hierarchical, two or more components) lets the
+population patterns of different components share electrodes a priori.
+Without it, the prior treats them as unrelated, which with a few subjects
+pulls their similarity toward 0.
 
 Pass only the classes you change; omitted classes keep their defaults:
 
@@ -325,7 +331,9 @@ by their cosine in the noise metric:
   (interval away from 0; negative means the same electrodes with opposite
   sign), not identity: values are pulled toward 0 by uncertainty, so a value
   below 1 does not rule out a shared component. Lower consistency also pulls
-  similarity toward 0.
+  similarity toward 0. When codes are correlated, the posterior-mean patterns
+  in `patterns_population` blend the components, so read overlap from this
+  measure rather than by comparing those patterns.
 - `within_person` (`|` only): expected similarity of the two patterns within
   one person, population plus deviations.
 - `random_correlation` (`|` only): the correlation of the two components'

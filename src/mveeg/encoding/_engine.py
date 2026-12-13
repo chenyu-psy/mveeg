@@ -8,6 +8,10 @@ subject) and per-subject scalar noise normalization:
     theta_pop[j] ~ N(0, d_pop[j] Sigma),  theta_s[j] ~ N(0, d_sub[j] Sigma)
     p(Sigma) propto |Sigma|^{-(p+1)/2}
 
+With ``corr_pop``, the population slope patterns are correlated across
+components, rows ~ N(0, D^1/2 R_pop D^1/2) with R_pop ~ LKJ; with
+``corr_sub``, so are the subject deviations of the slopes.
+
 so y ~ MN(0, V, Sigma), V = I + U D U', and with the patterns and Sigma
 integrated analytically
 
@@ -17,7 +21,8 @@ Only the log pattern variances (and atanh partial correlations of correlated
 subject deviations) are sampled. Variance names: ``g{k}`` population slope k,
 ``h{k}`` subject-deviation SD of slope k, ``kp`` population condition
 patterns, ``ks`` subject condition patterns, ``y{i}{j}`` partial correlation
-of the subject deviations of slopes i and j. Excluding a term removes its
+of the subject deviations of slopes i and j, ``z{i}{j}`` partial correlation
+of the population patterns of slopes i and j. Excluding a term removes its
 columns, a genuine restriction rather than a tiny variance.
 """
 
@@ -57,7 +62,8 @@ class ModelSpec:
     ``r_*`` is the prior median of a pattern size in noise units (the square
     root of its variance) and ``sd_*`` the prior SD of the log size, so the
     log variance has mean ``2 log r`` and SD ``2 sd``. ``corr_sub`` gives the
-    subject deviations of the slopes an LKJ(``lkj_eta``) correlation.
+    subject deviations of the slopes an LKJ(``lkj_eta``) correlation and
+    ``corr_pop`` the population slope patterns an LKJ(``lkj_eta_pop``) one.
     """
 
     pop_slopes: tuple[bool, ...]
@@ -72,6 +78,8 @@ class ModelSpec:
     sd_residual: float = float(np.log(10.0))
     corr_sub: bool = False
     lkj_eta: float = 1.0
+    corr_pop: bool = False
+    lkj_eta_pop: float = 1.0
 
 
 def _groups(spec: ModelSpec, K: int, m: int):
@@ -106,12 +114,16 @@ def _groups(spec: ModelSpec, K: int, m: int):
         lnsd.append(spec.sd_residual)
         sub_cols += list(range(K, m))
         sub_hyper += [idx] * (m - K)
-    n_sub = sum(spec.sub_slopes)
-    if spec.corr_sub and n_sub > 1:
-        sub_ids = [k for k in range(K) if spec.sub_slopes[k]]
-        for i in range(1, n_sub):
+    for flag, active, prefix in (
+        (spec.corr_sub, spec.sub_slopes, "y"),
+        (spec.corr_pop, spec.pop_slopes, "z"),
+    ):
+        ids = [k for k in range(K) if active[k]]
+        if not flag or len(ids) < 2:
+            continue
+        for i in range(1, len(ids)):
             for j in range(i):
-                names.append(f"y{sub_ids[i]}{sub_ids[j]}")
+                names.append(f"{prefix}{ids[i]}{ids[j]}")
                 rscale.append(np.nan)
                 lnsd.append(np.nan)
     return (
@@ -144,15 +156,17 @@ class Model:
         a, ah, b, bh, names, rscale, lnsd = _groups(spec, stats.K, m)
         self.a, self.ah, self.b, self.bh = a, ah, b, bh
         self.names, self.rscale, self.lnsd = names, rscale, lnsd
-        self.is_corr = np.array([nm[0] == "y" for nm in names], bool)
+        self.is_corr = np.array([nm[0] in "yz" for nm in names], bool)
         self.var_idx = np.flatnonzero(~self.is_corr)
-        self.corr_idx = np.flatnonzero(self.is_corr)
-        self.cs_idx = self.corr_idx
+        self.corr_idx = np.flatnonzero(self.is_corr)  # subject ("y") then population ("z")
+        self.cs_idx = np.array([i for i, nm in enumerate(names) if nm[0] == "y"], int)
+        self.ps_idx = np.array([i for i, nm in enumerate(names) if nm[0] == "z"], int)
         # slope rows come first in a (population) and in b (subject)
         self.n_slope = int(sum(spec.pop_slopes))
         self.n_sub_slope = int(sum(spec.sub_slopes))
         self.corr_beta = np.array(
-            lkj_betas(self.n_sub_slope, spec.lkj_eta) if len(self.cs_idx) else []
+            (lkj_betas(self.n_sub_slope, spec.lkj_eta) if len(self.cs_idx) else [])
+            + (lkj_betas(self.n_slope, spec.lkj_eta_pop) if len(self.ps_idx) else [])
         )
         self.spec = spec
         A, B = stats.A, stats.B
@@ -193,20 +207,11 @@ class Model:
 
     def corr_chol(self, theta: np.ndarray) -> np.ndarray:
         """Cholesky factor (n, ns, ns) of the subject-deviation slope correlation."""
-        idx, ns = self.cs_idx, self.n_sub_slope
-        n = theta.shape[0]
-        w = np.zeros((n, ns, ns))
-        w[:, 0, 0] = 1.0
-        z = np.tanh(theta[:, idx])
-        c = 0
-        for i in range(1, ns):
-            ssq = np.zeros(n)
-            for j in range(i):
-                w[:, i, j] = z[:, c] * np.sqrt(1 - ssq)
-                ssq += w[:, i, j] ** 2
-                c += 1
-            w[:, i, i] = np.sqrt(1 - ssq)
-        return w
+        return _vine_chol(np.tanh(theta[:, self.cs_idx]), self.n_sub_slope)
+
+    def pop_corr_chol(self, theta: np.ndarray) -> np.ndarray:
+        """Cholesky factor (n, na, na) of the population slope-pattern correlation."""
+        return _vine_chol(np.tanh(theta[:, self.ps_idx]), self.n_slope)
 
     def _log_prior_var(self, theta: np.ndarray) -> np.ndarray:
         r, sd = self.rscale[self.var_idx], 2 * self.lnsd[self.var_idx]
@@ -257,7 +262,19 @@ class Model:
             P = np.broadcast_to(self.sum_Aaa, (n, na, na)).copy()
             q = np.broadcast_to(self.sum_Ba, (n, na, p)).copy()
         if na:
-            P = P + np.einsum("ij,nj->nij", np.eye(na), 1 / dpop)
+            pop_prec = np.einsum("ij,nj->nij", np.eye(na), 1 / dpop)
+            if len(self.ps_idx):
+                ms = self.n_slope
+                wp = self.pop_corr_chol(theta)
+                wpinv = np.linalg.solve(wp, np.broadcast_to(np.eye(ms), wp.shape))
+                sd_inv = 1 / np.sqrt(dpop[:, :ms])
+                pop_prec[:, :ms, :ms] = (
+                    np.einsum("nki,nkj->nij", wpinv, wpinv)
+                    * sd_inv[:, :, None]
+                    * sd_inv[:, None, :]
+                )
+                logdet_v += 2 * np.log(np.diagonal(wp, axis1=1, axis2=2)).sum(1)
+            P = P + pop_prec
             Lp = np.linalg.cholesky(P)
             logdet_v += 2 * np.log(np.diagonal(Lp, axis1=1, axis2=2)).sum(1)
             mu = np.linalg.solve(P, q)  # (n, na, p) population posterior mean
@@ -350,19 +367,47 @@ def permute_draws(full: Model, perm: Model, draws: np.ndarray, order) -> np.ndar
             out[:, i] = draws[:, full.names.index(f"{nm[0]}{order[int(nm[1:])]}")]
         elif nm in ("kp", "ks"):
             out[:, i] = draws[:, full.names.index(nm)]
-    ids = [k for k in range(full.stats.K) if full.spec.sub_slopes[k]]
-    q = [ids.index(k) for k in order if k in ids]
-    W = full.corr_chol(draws)
-    R = W @ W.transpose(0, 2, 1)
-    R = R[:, q][:, :, q]
-    Wn = np.linalg.cholesky(R)
+    for active, chol, idx in (
+        (full.spec.sub_slopes, full.corr_chol, perm.cs_idx),
+        (full.spec.pop_slopes, full.pop_corr_chol, perm.ps_idx),
+    ):
+        if not len(idx):
+            continue
+        ids = [k for k in range(full.stats.K) if active[k]]
+        q = [ids.index(k) for k in order if k in ids]
+        W = chol(draws)
+        R = (W @ W.transpose(0, 2, 1))[:, q][:, :, q]
+        out[:, idx] = _vine_partials(np.linalg.cholesky(R))
+    return out
+
+
+def _vine_chol(z: np.ndarray, k: int) -> np.ndarray:
+    """Cholesky factors (n, k, k) of correlation matrices from C-vine partial correlations."""
+    n = z.shape[0]
+    w = np.zeros((n, k, k))
+    w[:, 0, 0] = 1.0
     c = 0
-    for i in range(1, len(q)):
-        ssq = np.zeros(len(draws))
+    for i in range(1, k):
+        ssq = np.zeros(n)
         for j in range(i):
-            z = Wn[:, i, j] / np.sqrt(1 - ssq)
-            out[:, perm.cs_idx[c]] = np.arctanh(np.clip(z, -1 + 1e-15, 1 - 1e-15))
-            ssq += Wn[:, i, j] ** 2
+            w[:, i, j] = z[:, c] * np.sqrt(1 - ssq)
+            ssq += w[:, i, j] ** 2
+            c += 1
+        w[:, i, i] = np.sqrt(1 - ssq)
+    return w
+
+
+def _vine_partials(w: np.ndarray) -> np.ndarray:
+    """atanh partial correlations (n, k(k-1)/2) of Cholesky factors w (inverse of _vine_chol)."""
+    n, k = w.shape[0], w.shape[1]
+    out = np.empty((n, k * (k - 1) // 2))
+    c = 0
+    for i in range(1, k):
+        ssq = np.zeros(n)
+        for j in range(i):
+            z = w[:, i, j] / np.sqrt(1 - ssq)
+            out[:, c] = np.arctanh(np.clip(z, -1 + 1e-15, 1 - 1e-15))
+            ssq += w[:, i, j] ** 2
             c += 1
     return out
 
@@ -645,58 +690,61 @@ def consistency(model: Model, draws: np.ndarray, k: int) -> np.ndarray:
     return energy / (energy + hk * p)
 
 
-def pattern_similarity(model: Model, draws: np.ndarray, n_sim: int = 4000, seed: int = 0):
+def _pattern_draws(model: Model, draws: np.ndarray, rng) -> tuple[np.ndarray, np.ndarray]:
+    """One draw of the whitened population slope patterns per hyperparameter draw.
+
+    Returns (u, mom): u (n, n_slope, p) with u_k = Sigma^-1/2 beta_k, using
+    Sigma^-1 = E[Sigma^-1 | y, theta] = n_eff Q^-1, and the solve() moments.
+    """
+    mom = model.solve(draws, moments=True)
+    ns = model.n_slope
+    L = np.linalg.cholesky(mom["quad"] / model.stats.n_eff)
+    mu = mom["mu_pop"][:, :ns]
+    muw = np.linalg.solve(L[:, None], mu[..., None])[..., 0]
+    Lv = np.linalg.cholesky(mom["var_pop"][:, :ns, :ns])
+    return muw + Lv @ rng.normal(size=muw.shape), mom
+
+
+def pattern_similarity(model: Model, draws: np.ndarray, seed: int = 0):
     """Draws of the population similarity of every pair of slope patterns.
 
     Cosine in the noise-covariance metric, beta_j' Sigma^-1 beta_k / (|beta_j| |beta_k|),
-    from the posterior mean patterns, the K x K posterior row covariance and
-    E[Sigma]. Interval away from 0 = overlap; values are pulled toward 0, so a
-    value below 1 does not rule out a shared component. Returns {(j, k): draws}.
+    of one draw of the population patterns per hyperparameter draw. Returns
+    {(j, k): draws}.
     """
-    mom = model.solve(draws, moments=True)
-    n, p = model.stats.n_eff, model.p
-    slopes = [int(k) for k in model.a if k < model.stats.K]
-    rows = slice(0, len(slopes))
-    M = mom["mu_pop"][:, rows].mean(0)
-    V = mom["var_pop"][:, rows, rows].mean(0)
-    Sig = mom["quad"].mean(0) / (n - p - 1)
-    # Work in whitened coordinates: u = beta L^-T with Sigma = L L'.
-    Lc = np.linalg.cholesky(Sig)
-    Mw = np.linalg.solve(Lc, M.T).T
-    rng = np.random.default_rng(seed)
-    U = Mw + np.einsum(
-        "ij,njp->nip", np.linalg.cholesky(V), rng.normal(size=(n_sim, len(slopes), p))
-    )
-    U /= np.linalg.norm(U, axis=2, keepdims=True)
+    u, _ = _pattern_draws(model, draws, np.random.default_rng(seed))
+    slopes = [int(k) for k in model.a[: model.n_slope]]
+    norm = np.einsum("nkp,nkp->nk", u, u)
     out = {}
     for a in range(len(slopes)):
         for b in range(a + 1, len(slopes)):
-            out[(slopes[a], slopes[b])] = np.einsum("np,np->n", U[:, a], U[:, b])
+            dot = np.einsum("np,np->n", u[:, a], u[:, b])
+            out[(slopes[a], slopes[b])] = dot / np.sqrt(norm[:, a] * norm[:, b])
     return out
 
 
-def within_similarity(model: Model, draws: np.ndarray, pair) -> tuple[np.ndarray, np.ndarray]:
+def within_similarity(
+    model: Model, draws: np.ndarray, pair, seed: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
     """Draws of within-person similarity of two slopes and of their deviation correlation.
 
     A person's pattern is population + deviation, deviations ~ MN(0, H, Sigma).
-    Expected noise-metric inner products, per hyperparameter draw:
-        E[b_j' Sigma^-1 b_k] = n mu_j' Q^-1 mu_k + p V_jk   (population part)
-                               + p H_jk                      (deviation part)
-    similarity = E[inner_jk] / sqrt(E[inner_jj] E[inner_kk]). Needs correlated
+    With one draw u of the whitened population patterns per hyperparameter draw,
+    the expected noise-metric inner products over persons are
+        u_j' u_k + p H_jk,
+    and similarity = inner_jk / sqrt(inner_jj inner_kk). Needs correlated
     deviations (``corr_sub``) and a subject term for both slopes.
     """
-    mom = model.solve(draws, moments=True)
-    n, p = model.stats.n_eff, model.p
+    u, _ = _pattern_draws(model, draws, np.random.default_rng(seed))
     ia = [list(model.a).index(k) for k in pair]
     ib = [list(model.b).index(k) for k in pair]
-    mu = mom["mu_pop"][:, ia]
-    Qinv_mu = np.linalg.solve(mom["quad"][:, None], mu[..., None])[..., 0]
-    inner = n * np.einsum("nip,njp->nij", mu, Qinv_mu) + p * mom["var_pop"][:, ia][:, :, ia]
+    ua = u[:, ia]
+    inner = np.einsum("nip,njp->nij", ua, ua)
     dsub = np.exp(draws)[:, model.bh][:, ib]
     H = np.einsum("ni,nj->nij", np.sqrt(dsub), np.sqrt(dsub))
     ws = model.corr_chol(draws)
     R = np.einsum("nik,njk->nij", ws, ws)[:, ib][:, :, ib]
-    inner = inner + p * H * R
+    inner = inner + model.p * H * R
     sim = inner[:, 0, 1] / np.sqrt(inner[:, 0, 0] * inner[:, 1, 1])
     return sim, R[:, 0, 1]
 

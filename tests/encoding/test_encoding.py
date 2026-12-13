@@ -472,7 +472,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
     pipeline = _pipeline(dataset)
     pipeline.estimate_hierarchical_slopes(
         formula="a + b + (a + b | subject) + (1 | condition)",
-        prior={"random_correlation": lkj(2)},
+        prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
         bf_tests=["population", "random", "individual", "random_correlation"],
         file=file,
         seed=5,
@@ -540,8 +540,12 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         ).fetchall()
         assert all(value == pytest.approx(1.0) for _, value in noise)
         assert connection.execute(
-            "SELECT class, eta FROM priors WHERE distribution = 'lkj'"
-        ).fetchall() == [("random_correlation", 2.0)]
+            "SELECT class, eta FROM priors WHERE distribution = 'lkj' ORDER BY class"
+        ).fetchall() == [("population_correlation", 3.0), ("random_correlation", 2.0)]
+        assert connection.execute(
+            "SELECT DISTINCT parameter FROM diagnostics_population "
+            "WHERE parameter LIKE '%correlation%' ORDER BY parameter"
+        ).fetchall() == [("population_correlation[a,b]",), ("random_correlation[a,b]",)]
         assert connection.execute("SELECT COUNT(*) FROM trials").fetchone()[0] == 3 * 36
         pop = connection.execute(
             "SELECT mean FROM patterns_population WHERE predictor='a' AND channel='Fz' "
@@ -585,6 +589,7 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"formula": "a + b + (a | subject)", "bf_tests": ["random_correlation"]}, "at least two"),
         ({"bf_tests": ["component"]}, "no bf_tests"),
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
+        ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
     ]
     for arguments, message in cases:
         with pytest.raises(ValueError, match=message):

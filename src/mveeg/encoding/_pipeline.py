@@ -200,7 +200,8 @@ class EncodingPipeline(ModelPipeline):
         ones, and no subject term fits population patterns only.
         ``(1 | column)`` adds condition patterns orthogonal to the theory.
         Prior classes are ``"population"``, ``"random"``, ``"condition"``
-        (``lognormal``) and ``"random_correlation"`` (``lkj``). ``bf_tests``
+        (``lognormal``), ``"random_correlation"`` and ``"population_correlation"``
+        (``lkj``). ``bf_tests``
         chooses from ``"population"``, ``"random"``, ``"individual"`` and
         ``"random_correlation"``; ``bf_method`` is ``"draws"`` (from the full
         model's posterior) or ``"bridge"`` (fit each reduced model).
@@ -222,6 +223,8 @@ class EncodingPipeline(ModelPipeline):
             classes["condition"] = LogNormal
         if correlated:
             classes["random_correlation"] = LKJ
+        if len(parsed.components) > 1:
+            classes["population_correlation"] = LKJ
         priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
         tests = _validate_bf_tests(
             bf_tests,
