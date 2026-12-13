@@ -322,7 +322,6 @@ class EncodingPipeline(ModelPipeline):
         *,
         formula: str,
         condition: str,
-        prior: Mapping[str, object] | None = None,
         generalization: bool = False,
         file: str | Path,
         recompute: str = "never",
@@ -332,14 +331,15 @@ class EncodingPipeline(ModelPipeline):
     ) -> None:
         """Score every trial on its subject's slope patterns, cross-validated.
 
-        In each fold of ``setup_cv()``, the subject slope model of
-        ``estimate_subject_slopes()`` (same formula and ``"component"`` and
-        ``"condition"`` priors) is fitted to the training trials of every
-        bin. Each held-out trial ``y`` scores ``(y - m)' inv(S) b /
+        In each fold of ``setup_cv()``, the subject's patterns (same formula
+        as ``estimate_subject_slopes()``) are fitted to the training trials of
+        every bin with a flat pattern prior, so they are the least-squares
+        patterns. Each held-out trial ``y`` scores ``(y - m)' inv(S) b /
         sqrt(b' inv(S) b)`` per component, with ``m`` the training mean and
         ``b`` and ``S`` the fold's posterior-mean pattern and channel
         covariance, so scores are in units of the subject's trial noise (SD
-        about 1).
+        about 1). The slope priors are not used: with correlated codes they
+        would mix the patterns.
         ``condition`` names the column whose values stratify the folds and,
         with ``generalization=True``, group the train x test time scores.
 
@@ -352,9 +352,6 @@ class EncodingPipeline(ModelPipeline):
         parsed = parse_formula(formula, hierarchical=False)
         _validate_recompute(recompute, pooled=None)
         _validate_expression_arguments(condition, generalization)
-        priors = resolve_priors(
-            prior, classes=_subject_prior_classes(parsed), function="estimate_expression"
-        )
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -362,7 +359,7 @@ class EncodingPipeline(ModelPipeline):
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
         cv = {**self._cv, "seed": seed if self._cv["seed"] is None else self._cv["seed"]}
-        config = self._expression_config(parsed, condition, priors, cv, generalization, seed)
+        config = self._expression_config(parsed, condition, cv, generalization, seed)
         analysis_fingerprint, reset = check_analysis_settings(path, existing, config, recompute)
         initialize_subject_store(
             path,
@@ -370,7 +367,7 @@ class EncodingPipeline(ModelPipeline):
             seed=seed,
             config=config,
             fingerprint=analysis_fingerprint,
-            priors=priors_table(priors),
+            priors=None,
             reset=reset,
         )
         selection = self._subjects_to_fit(path, recompute, subject_tables=EXPRESSION_SUBJECT_TABLES)
@@ -384,10 +381,8 @@ class EncodingPipeline(ModelPipeline):
             fingerprints,
             parsed=parsed,
             condition=condition,
-            priors=priors,
             cv=cv,
             generalization=generalization,
-            seed=seed,
             n_jobs=n_jobs,
             progress=progress,
         )
@@ -531,33 +526,19 @@ class EncodingPipeline(ModelPipeline):
         *,
         parsed: Formula,
         condition: str,
-        priors: dict,
         cv: dict,
         generalization: bool,
-        seed: int,
         n_jobs: int,
         progress: bool,
     ) -> None:
         """Score each subject in ``subjects`` and save it in its own transaction."""
 
-        settings = FitSettings(
-            level="subject",
-            components=parsed.components,
-            random=(),
-            correlated=False,
-            condition=parsed.condition,
-            priors={name: priors[name] for name in _subject_prior_classes(parsed)},
-            bf_tests=(),
-            bf_method="draws",
-        )
         job = partial(
             _expression_job,
             self,
             formula=parsed,
-            settings=settings,
             condition=condition,
             cv=cv,
-            seed=seed,
             generalization=bool(generalization),
         )
         save_subjects(
@@ -594,18 +575,15 @@ class EncodingPipeline(ModelPipeline):
         )
         return config
 
-    def _expression_config(self, parsed, condition, priors, cv, generalization, seed) -> dict:
+    def _expression_config(self, parsed, condition, cv, generalization, seed) -> dict:
         config = self._base_config("expression", seed)
         config.update(
             {
                 "formula": parsed.text,
                 "condition": condition,
-                "prior": _prior_config(priors),
-                "prior_units": "µV per code SD",
+                "pattern_prior": "flat",
                 "cv": cv,
                 "generalization": bool(generalization),
-                "sampler": {**_sampler_config(), "summary_draws": _SUMMARY_DRAWS},
-                "interval": 0.95,
             }
         )
         return config
@@ -806,16 +784,14 @@ def _expression_job(
     pipeline,
     subject: str,
     formula: Formula,
-    settings,
     *,
     condition: str,
     cv: dict,
-    seed: int,
     generalization: bool,
 ) -> dict:
     """Prepare and score one subject; errors are returned with the failing phase.
 
-    ``seed`` is the analysis seed; fold assignment uses the CV seed.
+    Fold assignment uses the CV seed.
     """
 
     phase = "preparation"
@@ -834,10 +810,8 @@ def _expression_job(
             design.codes,
             design.labels,
             design.conditions,
-            settings=settings,
             folds=cv["folds"],
             fold_seed=bin_seed(cv["seed"], "folds", subject),
-            seed=bin_seed(seed, subject),
             generalization=generalization,
         )
         times = prepared["time_bins"]["time"].to_numpy(dtype=int)

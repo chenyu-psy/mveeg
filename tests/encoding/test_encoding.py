@@ -15,7 +15,12 @@ from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
 from mveeg.encoding import EncodingPipeline, init_pipeline, lkj, lognormal
 from mveeg.encoding._engine import residual_basis
-from mveeg.encoding._expression import assign_folds, expression_filters
+from mveeg.encoding._expression import (
+    assign_folds,
+    expression_filters,
+    fold_patterns,
+    score_subject,
+)
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
 from mveeg.encoding._prepare import build_design, parse_formula
 from mveeg.encoding._priors import LKJ, LogNormal, resolve_priors
@@ -690,6 +695,66 @@ def test_expression_filters_give_unit_noise_and_project_on_the_pattern():
     assert np.einsum("kp,kp->k", filters, beta) == pytest.approx(expected)
 
 
+def test_fold_patterns_are_least_squares_with_the_posterior_mean_covariance():
+    rng = np.random.default_rng(3)
+    n, p = 80, 5
+    X = rng.multivariate_normal([0, 0], [[1, 0.6], [0.6, 1]], size=n)
+    Y = X @ rng.normal(size=(2, p)) + rng.normal(size=(n, p))
+    X, Y = X - X.mean(0), Y - Y.mean(0)
+    beta, sigma = fold_patterns(X.T @ X, X.T @ Y, Y.T @ Y, n)
+    ols = np.linalg.lstsq(X, Y, rcond=None)[0]
+    np.testing.assert_allclose(beta, ols)
+    residual = Y - X @ ols
+    # Flat pattern prior, Jeffreys Sigma: Sigma | y ~ inverse-Wishart(R, n - 1 - m).
+    np.testing.assert_allclose(sigma, residual.T @ residual / (n - 1 - 2 - p - 1))
+    with pytest.raises(ValueError, match="too few"):
+        fold_patterns(X[:6].T @ X[:6], X[:6].T @ Y[:6], Y[:6].T @ Y[:6], 6)
+
+
+def _correlated_code_subject(rng, cosine, size=0.2, n=500, p=28, replicates=5):
+    """Codes correlated 0.4; patterns of noise-metric size ``size`` and noise cosine ``cosine``."""
+
+    root = rng.normal(size=(p, p)) * np.linspace(3, 0.3, p)  # unequal channel noise, correlated
+    sigma = root @ root.T / p + 0.1 * np.eye(p)
+    whiten = np.linalg.cholesky(sigma)
+    a, b = np.linalg.qr(rng.normal(size=(p, 2)))[0].T  # orthonormal after whitening
+    patterns = np.stack([a, cosine * a + np.sqrt(1 - cosine**2) * b]) @ whiten.T * size
+    codes = rng.multivariate_normal([0, 0], [[1, 0.4], [0.4, 1]], size=n)
+    codes = (codes - codes.mean(0)) / codes.std(0)
+    noise = rng.normal(size=(n, replicates, p)) @ whiten.T
+    data = (codes @ patterns)[:, None] + noise  # (n, replicates, p): each replicate a bin
+    return codes, data.transpose(0, 2, 1)
+
+
+@pytest.mark.parametrize("cosine", [0.0, -0.4])
+def test_expression_of_correlated_codes_does_not_mix_their_patterns(cosine):
+    # Codes correlated 0.4 with weak patterns, where the slope model's size priors
+    # mixed them: here the m pattern then expressed omega at +0.041 with orthogonal
+    # patterns, and a true overlap of -0.4 gave a ratio of -0.02 instead of -0.33.
+    rng = np.random.default_rng(17)
+    cross, own = [], []
+    for _ in range(40):
+        codes, data = _correlated_code_subject(rng, cosine)
+        n = len(codes)
+        result = score_subject(
+            data, np.zeros(n, int), np.ones(n, bool), codes, None, {},
+            folds=5, fold_seed=int(rng.integers(1e9)), generalization=False,
+        )  # fmt: skip
+        X = np.column_stack([np.ones(n), codes])
+        for t in range(data.shape[2]):
+            m_slopes = np.linalg.lstsq(X, result["scores"][:, 0, t], rcond=None)[0]
+            omega_slopes = np.linalg.lstsq(X, result["scores"][:, 1, t], rcond=None)[0]
+            cross += [m_slopes[2], omega_slopes[1]]
+            own += [m_slopes[1], omega_slopes[2]]
+    cross, own = np.mean(cross), np.mean(own)
+    assert own > 0.08
+    if cosine == 0:
+        assert abs(cross) < 0.02  # +0.010 here (SE 0.004)
+    else:
+        # A noisy filter attenuates the overlap: least squares gives about -0.33 x own.
+        assert -0.45 < cross / own < -0.2
+
+
 def test_hypotheses_parse_to_linear_weights():
     parsed = parse_hypothesis("COLOR - NUMBER > 0")
     assert (parsed.test, parsed.weights) == (">", {"COLOR": 1.0, "NUMBER": -1.0})
@@ -842,7 +907,7 @@ def test_expression_writes_the_documented_tables(expression_file):
         "channel_noise_subjects",
         "design_diagnostics",
     }
-    assert _tables(file) == expected | SUPPORT_TABLES
+    assert _tables(file) == expected | (SUPPORT_TABLES - {"priors"})
     for table in expected:
         assert _columns(file, table) == RESULT_COLUMNS[table], table
     with duckdb.connect(str(file), read_only=True) as connection:
@@ -856,6 +921,7 @@ def test_expression_writes_the_documented_tables(expression_file):
         ).df()
         grid = connection.execute("SELECT * FROM generalization_subjects").df()
     assert config["analysis"] == "expression" and config["condition"] == "condition"
+    assert config["pattern_prior"] == "flat" and "prior" not in config
     assert config["cv"] == {"folds": 3, "seed": 5, "expression_only": {"condition": ["P"]}}
     assert list(trials.columns[:3]) == ["subject_index", "epoch_index", "fold"]
     assert set(trials["fold"]) == {1, 2, 3}

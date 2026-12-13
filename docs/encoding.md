@@ -347,6 +347,10 @@ for per-participant BFs. Its limits:
 - no population patterns, population BFs, consistency or similarity;
 - weak patterns are shrunk toward 0 by each subject's prior, so an average of
   subject patterns understates the population pattern;
+- with correlated codes, the posterior-mean patterns are blended (each is
+  pulled toward the others' patterns where the data cannot separate them), so
+  compare the patterns of correlated components with expression, not with
+  subject patterns;
 - group steps done downstream (for example averaging the posterior-mean
   patterns, or a t-test on them) are the user's own two-step analysis, which
   ignores each subject's uncertainty and can disagree with the hierarchical
@@ -366,7 +370,6 @@ pipeline.setup_cv(folds=5, seed=None, expression_only={})
 pipeline.estimate_expression(
     formula="color + number + load + (1 | label)",
     condition="label",
-    prior=None,
     generalization=False,
     file="results/expression.duckdb",
     recompute="never",
@@ -376,16 +379,20 @@ pipeline.estimate_expression(
 )
 ```
 
-In each fold, the subject model of `estimate_subject_slopes()` (same formula,
-same `component` and `condition` priors) is fitted to the other folds' trials
-in every bin. Its posterior-mean pattern `b` and channel covariance `S` give
-each held-out trial `y` the score
+In each fold, the subject's patterns (same formula as
+`estimate_subject_slopes()`) are fitted to the other folds' trials in every
+bin with a flat pattern prior: the posterior-mean pattern `b` is the
+least-squares pattern, and `S` is the posterior-mean channel covariance. They
+give each held-out trial `y` the score
 
 ```text
 expression = (y - m)' inv(S) b / sqrt(b' inv(S) b)
 ```
 
-with `m` the training trials' mean. Weighting channels by `inv(S)` uses the
+with `m` the training trials' mean. Expression uses no size prior. Scaling a
+pattern does not change its score, so a size prior could change scores only by
+mixing the patterns of correlated codes, which would make one code's pattern
+express the other code. Weighting channels by `inv(S)` uses the
 noise covariance, so channels with correlated noise do not count twice. The
 score is in units of the subject's trial noise: trial-to-trial noise has an SD
 of about 1 for every subject, and a condition mean of 0.3 means the pattern
@@ -551,7 +558,7 @@ Supporting tables (all files):
 - `channels(channel, x, y)`
 - `time_bins(time, start, end)` in milliseconds
 - `priors(class, distribution, median, factor, eta)`, one row per prior class;
-  `median` in µV per code SD
+  `median` in µV per code SD (slope files only; expression uses no prior)
 
 Hierarchical file (`estimate_hierarchical_slopes()`):
 
