@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import duckdb
 import mne
@@ -13,14 +14,26 @@ import pytest
 import mveeg.encoding._pipeline as encoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
-from mveeg.encoding import EncodingPipeline, init_pipeline, lkj, lognormal
+from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, lognormal
 from mveeg.encoding._engine import residual_basis
-from mveeg.encoding._expression import assign_folds, expression_filters
+from mveeg.encoding._expression import (
+    assign_folds,
+    expression_filters,
+    fold_patterns,
+    score_subject,
+)
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
+from mveeg.encoding._pipeline import _prior_config, _warn_complex_model, _warn_correlation_bfs
 from mveeg.encoding._prepare import build_design, parse_formula
-from mveeg.encoding._priors import LKJ, LogNormal, resolve_priors
-from mveeg.encoding._slopes import FitSettings, design_transform, fit_bin, subject_statistics
-from mveeg.encoding._storage import RESULT_COLUMNS, SUBJECT_TABLES
+from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
+from mveeg.encoding._slopes import (
+    FitSettings,
+    _full_spec,
+    design_transform,
+    fit_bin,
+    subject_statistics,
+)
+from mveeg.encoding._storage import RESULT_COLUMNS, SUBJECT_TABLES, priors_table
 from mveeg.prep import open_pipeline
 
 # ---------------------------------------------------------------------------
@@ -107,6 +120,121 @@ def test_prior_objects_validate_and_merge_with_defaults():
         resolve_priors({"random_correlation": lognormal()}, classes=classes, function="f")
     with pytest.raises(TypeError, match="lognormal"):
         resolve_priors({"population": "lognormal(0.5, 10)"}, classes=classes, function="f")
+
+
+def test_constant_prior_fixes_population_correlation_only_at_zero():
+    assert constant(0) == Constant(value=0.0)
+    with pytest.raises(TypeError):
+        constant("0")
+    classes = {
+        "population": LogNormal,
+        "random_correlation": LKJ,
+        "population_correlation": (LKJ, Constant),
+    }
+    priors = resolve_priors(None, classes=classes, function="f")
+    assert priors["population_correlation"] == lkj(1)
+    priors = resolve_priors({"population_correlation": constant(0)}, classes=classes, function="f")
+    assert priors["population_correlation"] == constant(0)
+    with pytest.raises(ValueError, match="only constant\\(0\\)"):
+        resolve_priors({"population_correlation": constant(0.5)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="'\\|\\|'"):
+        resolve_priors({"random_correlation": constant(0)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="cannot be constant"):
+        resolve_priors({"population": constant(0)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="constant\\(0\\)"):
+        resolve_priors({"population_correlation": lognormal()}, classes=classes, function="f")
+    # Saved settings tell constant(0) from lkj, so a changed choice refits.
+    assert _prior_config(priors)["population_correlation"] == {
+        "distribution": "constant",
+        "value": 0.0,
+    }
+    table = priors_table(priors).set_index("class")
+    assert table.loc["population_correlation", "distribution"] == "constant"
+
+
+def test_constant_population_correlation_is_the_independent_model():
+    rng = np.random.default_rng(3)
+    S, n, p = 3, 120, 4
+    beta = rng.normal(size=(2, p))
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 2))
+        x = (x - x.mean(0)) / x.std(0)
+        y = x @ (beta + 0.3 * rng.normal(size=(2, p))) + rng.normal(size=(n, p))
+        y = y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    base = dict(
+        level="hierarchical",
+        components=("a", "b"),
+        random=("a", "b"),
+        correlated=True,
+        condition=None,
+        bf_tests=("population", "random", "individual", "random_correlation"),
+        bf_method="draws",
+    )
+    sizes = {"population": lognormal(), "random": lognormal(), "random_correlation": lkj()}
+    fixed = FitSettings(**base, priors={**sizes, "population_correlation": constant(0)})
+    independent = FitSettings(**base, priors=sizes)  # no population correlation at all
+    free = FitSettings(**base, priors={**sizes, "population_correlation": lkj()})
+    assert _full_spec(fixed, 1.0) == _full_spec(independent, 1.0)
+    assert _full_spec(free, 1.0).corr_pop and not _full_spec(fixed, 1.0).corr_pop
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    kwargs = dict(scale=np.ones(2), seed=4)
+    assert fit_bin(*data, settings=fixed, **kwargs) == fit_bin(
+        *data, settings=independent, **kwargs
+    )
+
+
+def test_correlation_bfs_for_every_pair_of_three_components():
+    rng = np.random.default_rng(5)
+    S, n, p = 4, 200, 8
+    beta = rng.normal(size=(3, p))
+    beta[2] = -0.9 * beta[1] + 0.4 * rng.normal(size=p)  # b and c overlap strongly
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 3))
+        x = (x - x.mean(0)) / x.std(0)
+        y = x @ (beta + 0.3 * rng.normal(size=(3, p))) + rng.normal(size=(n, p))
+        y = y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    priors = {
+        "population": lognormal(),
+        "random": lognormal(),
+        "random_correlation": lkj(),
+        "population_correlation": lkj(),
+    }
+    settings = FitSettings(
+        level="hierarchical",
+        components=("a", "b", "c"),
+        random=("a", "b", "c"),
+        correlated=True,
+        condition=None,
+        priors=priors,
+        bf_tests=("random_correlation", "population_correlation"),
+        bf_method="draws",
+    )
+    rows = fit_bin(*data, settings=settings, scale=np.ones(3), seed=6)["bayes_factors"]
+    pairs = {(r["test"], r["component"], r["component_b"]): r["log_bf"] for r in rows}
+    for test in ("random_correlation", "population_correlation"):
+        assert {k[1:] for k in pairs if k[0] == test} == {("a", "b"), ("a", "c"), ("b", "c")}
+    assert pairs["population_correlation", "b", "c"] > 2
+
+
+def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
+    with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
+        _warn_correlation_bfs(["random_correlation"], "draws")
+    with pytest.warns(UserWarning, match="n_steps=2000 may not be.*n_steps=4000"):
+        _warn_complex_model(4, 2000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_correlation_bfs(["population_correlation"], "bridge")
+        _warn_correlation_bfs(["population", "random"], "draws")
+        _warn_complex_model(3, 2000)
 
 
 # ---------------------------------------------------------------------------
@@ -470,14 +598,21 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
     file = tmp_path / "hierarchical.duckdb"
     pipeline = _pipeline(dataset)
-    pipeline.estimate_hierarchical_slopes(
-        formula="a + b + (a + b | subject) + (1 | condition)",
-        prior={"random_correlation": lkj(2)},
-        bf_tests=["population", "random", "individual", "random_correlation"],
-        file=file,
-        seed=5,
-        progress=False,
-    )
+    with pytest.warns(UserWarning, match="bf_method='draws'"):
+        pipeline.estimate_hierarchical_slopes(
+            formula="a + b + (a + b | subject) + (1 | condition)",
+            prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
+            bf_tests=[
+                "population",
+                "random",
+                "individual",
+                "random_correlation",
+                "population_correlation",
+            ],
+            file=file,
+            seed=5,
+            progress=False,
+        )
     expected = {
         "patterns_population",
         "patterns_subjects",
@@ -505,6 +640,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
             ("individual", "b", None),
             ("population", "a", None),
             ("population", "b", None),
+            ("population_correlation", "a", "b"),
             ("random", "a", None),
             ("random", "b", None),
             ("random_correlation", "a", "b"),
@@ -540,8 +676,12 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         ).fetchall()
         assert all(value == pytest.approx(1.0) for _, value in noise)
         assert connection.execute(
-            "SELECT class, eta FROM priors WHERE distribution = 'lkj'"
-        ).fetchall() == [("random_correlation", 2.0)]
+            "SELECT class, eta FROM priors WHERE distribution = 'lkj' ORDER BY class"
+        ).fetchall() == [("population_correlation", 3.0), ("random_correlation", 2.0)]
+        assert connection.execute(
+            "SELECT DISTINCT parameter FROM diagnostics_population "
+            "WHERE parameter LIKE '%correlation%' ORDER BY parameter"
+        ).fetchall() == [("population_correlation[a,b]",), ("random_correlation[a,b]",)]
         assert connection.execute("SELECT COUNT(*) FROM trials").fetchone()[0] == 3 * 36
         pop = connection.execute(
             "SELECT mean FROM patterns_population WHERE predictor='a' AND channel='Fz' "
@@ -585,6 +725,17 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"formula": "a + b + (a | subject)", "bf_tests": ["random_correlation"]}, "at least two"),
         ({"bf_tests": ["component"]}, "no bf_tests"),
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
+        ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
+        ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
+        ({"n_steps": 50}, "n_steps must be an integer"),
+        ({"n_steps": 1500.0}, "n_steps must be an integer"),
+        (
+            {
+                "bf_tests": ["population_correlation"],
+                "prior": {"population_correlation": constant(0)},
+            },
+            "lkj",
+        ),
     ]
     for arguments, message in cases:
         with pytest.raises(ValueError, match=message):
@@ -611,6 +762,13 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_hierarchical_slopes(**arguments, n_steps=1000)
+    with duckdb.connect(str(file), read_only=True) as connection:
+        config = json.loads(
+            connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
+        )
+    assert config["sampler"]["n_steps"] == 2000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)
@@ -688,6 +846,66 @@ def test_expression_filters_give_unit_noise_and_project_on_the_pattern():
     assert np.einsum("kp,pq,kq->k", filters, sigma, filters) == pytest.approx([1, 1])
     expected = np.sqrt(np.einsum("kp,kp->k", beta, np.linalg.solve(sigma, beta.T).T))
     assert np.einsum("kp,kp->k", filters, beta) == pytest.approx(expected)
+
+
+def test_fold_patterns_are_least_squares_with_the_posterior_mean_covariance():
+    rng = np.random.default_rng(3)
+    n, p = 80, 5
+    X = rng.multivariate_normal([0, 0], [[1, 0.6], [0.6, 1]], size=n)
+    Y = X @ rng.normal(size=(2, p)) + rng.normal(size=(n, p))
+    X, Y = X - X.mean(0), Y - Y.mean(0)
+    beta, sigma = fold_patterns(X.T @ X, X.T @ Y, Y.T @ Y, n)
+    ols = np.linalg.lstsq(X, Y, rcond=None)[0]
+    np.testing.assert_allclose(beta, ols)
+    residual = Y - X @ ols
+    # Flat pattern prior, Jeffreys Sigma: Sigma | y ~ inverse-Wishart(R, n - 1 - m).
+    np.testing.assert_allclose(sigma, residual.T @ residual / (n - 1 - 2 - p - 1))
+    with pytest.raises(ValueError, match="too few"):
+        fold_patterns(X[:6].T @ X[:6], X[:6].T @ Y[:6], Y[:6].T @ Y[:6], 6)
+
+
+def _correlated_code_subject(rng, cosine, size=0.2, n=500, p=28, replicates=5):
+    """Codes correlated 0.4; patterns of noise-metric size ``size`` and noise cosine ``cosine``."""
+
+    root = rng.normal(size=(p, p)) * np.linspace(3, 0.3, p)  # unequal channel noise, correlated
+    sigma = root @ root.T / p + 0.1 * np.eye(p)
+    whiten = np.linalg.cholesky(sigma)
+    a, b = np.linalg.qr(rng.normal(size=(p, 2)))[0].T  # orthonormal after whitening
+    patterns = np.stack([a, cosine * a + np.sqrt(1 - cosine**2) * b]) @ whiten.T * size
+    codes = rng.multivariate_normal([0, 0], [[1, 0.4], [0.4, 1]], size=n)
+    codes = (codes - codes.mean(0)) / codes.std(0)
+    noise = rng.normal(size=(n, replicates, p)) @ whiten.T
+    data = (codes @ patterns)[:, None] + noise  # (n, replicates, p): each replicate a bin
+    return codes, data.transpose(0, 2, 1)
+
+
+@pytest.mark.parametrize("cosine", [0.0, -0.4])
+def test_expression_of_correlated_codes_does_not_mix_their_patterns(cosine):
+    # Codes correlated 0.4 with weak patterns, where the slope model's size priors
+    # mixed them: here the m pattern then expressed omega at +0.041 with orthogonal
+    # patterns, and a true overlap of -0.4 gave a ratio of -0.02 instead of -0.33.
+    rng = np.random.default_rng(17)
+    cross, own = [], []
+    for _ in range(40):
+        codes, data = _correlated_code_subject(rng, cosine)
+        n = len(codes)
+        result = score_subject(
+            data, np.zeros(n, int), np.ones(n, bool), codes, None, {},
+            folds=5, fold_seed=int(rng.integers(1e9)), generalization=False,
+        )  # fmt: skip
+        X = np.column_stack([np.ones(n), codes])
+        for t in range(data.shape[2]):
+            m_slopes = np.linalg.lstsq(X, result["scores"][:, 0, t], rcond=None)[0]
+            omega_slopes = np.linalg.lstsq(X, result["scores"][:, 1, t], rcond=None)[0]
+            cross += [m_slopes[2], omega_slopes[1]]
+            own += [m_slopes[1], omega_slopes[2]]
+    cross, own = np.mean(cross), np.mean(own)
+    assert own > 0.08
+    if cosine == 0:
+        assert abs(cross) < 0.02  # +0.010 here (SE 0.004)
+    else:
+        # A noisy filter attenuates the overlap: least squares gives about -0.33 x own.
+        assert -0.45 < cross / own < -0.2
 
 
 def test_hypotheses_parse_to_linear_weights():
@@ -844,7 +1062,7 @@ def test_expression_writes_the_documented_tables(expression_file):
         "channel_noise_subjects",
         "design_diagnostics",
     }
-    assert _tables(file) == expected | SUPPORT_TABLES
+    assert _tables(file) == expected | (SUPPORT_TABLES - {"priors"})
     for table in expected:
         assert _columns(file, table) == RESULT_COLUMNS[table], table
     with duckdb.connect(str(file), read_only=True) as connection:
@@ -858,6 +1076,7 @@ def test_expression_writes_the_documented_tables(expression_file):
         ).df()
         grid = connection.execute("SELECT * FROM generalization_subjects").df()
     assert config["analysis"] == "expression" and config["condition"] == "condition"
+    assert config["pattern_prior"] == "flat" and "prior" not in config
     assert config["cv"] == {"folds": 3, "seed": 5, "expression_only": {"condition": ["P"]}}
     assert list(trials.columns[:3]) == ["subject_index", "epoch_index", "fold"]
     assert set(trials["fold"]) == {1, 2, 3}

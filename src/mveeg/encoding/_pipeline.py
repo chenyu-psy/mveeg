@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -35,7 +36,7 @@ from ._prepare import (
     validate_expression_only,
     validate_segments,
 )
-from ._priors import LKJ, LogNormal, resolve_priors
+from ._priors import LKJ, Constant, LogNormal, resolve_priors
 from ._slopes import (
     _BF_DRAWS,
     _SUMMARY_DRAWS,
@@ -187,6 +188,7 @@ class EncodingPipeline(ModelPipeline):
         prior: Mapping[str, object] | None = None,
         bf_tests: Sequence[str] | None = None,
         bf_method: str = "draws",
+        n_steps: int = 2000,
         file: str | Path,
         recompute: str = "changed",
         seed: int | None = None,
@@ -200,10 +202,14 @@ class EncodingPipeline(ModelPipeline):
         ones, and no subject term fits population patterns only.
         ``(1 | column)`` adds condition patterns orthogonal to the theory.
         Prior classes are ``"population"``, ``"random"``, ``"condition"``
-        (``lognormal``) and ``"random_correlation"`` (``lkj``). ``bf_tests``
-        chooses from ``"population"``, ``"random"``, ``"individual"`` and
-        ``"random_correlation"``; ``bf_method`` is ``"draws"`` (from the full
-        model's posterior) or ``"bridge"`` (fit each reduced model).
+        (``lognormal``), ``"random_correlation"`` (``lkj``) and
+        ``"population_correlation"`` (``lkj``, or ``constant(0)`` for independent
+        population patterns). ``bf_tests`` chooses from ``"population"``,
+        ``"random"``, ``"individual"``, ``"random_correlation"`` and
+        ``"population_correlation"``; ``bf_method`` is
+        ``"draws"`` (from the full model's posterior) or ``"bridge"`` (fit each
+        reduced model). ``n_steps`` is the number of sampler steps per fit, the
+        first half warm-up (as ``iter`` in brms).
 
         The fit is one unit written in one transaction. ``recompute="changed"``
         reuses an existing result with the same settings and data and refits
@@ -222,12 +228,20 @@ class EncodingPipeline(ModelPipeline):
             classes["condition"] = LogNormal
         if correlated:
             classes["random_correlation"] = LKJ
+        if len(parsed.components) > 1:
+            classes["population_correlation"] = (LKJ, Constant)
         priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
         tests = _validate_bf_tests(
             bf_tests,
-            {"population", "random", "individual", "random_correlation"},
+            {"population", "random", "individual", "random_correlation", "population_correlation"},
             "estimate_hierarchical_slopes",
         )
+        if "population_correlation" in tests:
+            if isinstance(priors.get("population_correlation", Constant(0.0)), Constant):
+                raise ValueError(
+                    "bf_tests 'population_correlation' needs two or more components and an "
+                    "lkj() population_correlation prior."
+                )
         if {"random", "individual"} & set(tests) and not parsed.random:
             raise ValueError(
                 "bf_tests 'random' and 'individual' need subject deviations; add a "
@@ -239,13 +253,22 @@ class EncodingPipeline(ModelPipeline):
                 "least two components: write them as (a + b | subject), not '||'."
             )
         _validate_bf_method(bf_method)
+        n_steps = _validate_n_steps(n_steps)
+        _warn_correlation_bfs(tests, bf_method)
+        n_correlated = max(
+            len(parsed.random) if correlated else 0,
+            len(parsed.components) if isinstance(priors.get("population_correlation"), LKJ) else 0,
+        )
+        _warn_complex_model(n_correlated, n_steps)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
         path = result_path(file)
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
-        config = self._slope_config("hierarchical_slopes", parsed, priors, tests, bf_method, seed)
+        config = self._slope_config(
+            "hierarchical_slopes", parsed, priors, tests, bf_method, seed, n_steps=n_steps
+        )
         analysis_fingerprint, _reset = check_analysis_settings(path, existing, config, recompute)
 
         included = self._included_subjects()
@@ -272,6 +295,7 @@ class EncodingPipeline(ModelPipeline):
             priors=priors,
             bf_tests=tests,
             bf_method=bf_method,
+            n_steps=n_steps,
         )
         K = len(parsed.components)
         transforms = [design_transform(K, scale, conditions, s.conditions) for s in stats]
@@ -322,7 +346,6 @@ class EncodingPipeline(ModelPipeline):
         *,
         formula: str,
         condition: str,
-        prior: Mapping[str, object] | None = None,
         generalization: bool = False,
         file: str | Path,
         recompute: str = "never",
@@ -332,14 +355,15 @@ class EncodingPipeline(ModelPipeline):
     ) -> None:
         """Score every trial on its subject's slope patterns, cross-validated.
 
-        In each fold of ``setup_cv()``, the subject slope model of
-        ``estimate_subject_slopes()`` (same formula and ``"component"`` and
-        ``"condition"`` priors) is fitted to the training trials of every
-        bin. Each held-out trial ``y`` scores ``(y - m)' inv(S) b /
+        In each fold of ``setup_cv()``, the subject's patterns (same formula
+        as ``estimate_subject_slopes()``) are fitted to the training trials of
+        every bin with a flat pattern prior, so they are the least-squares
+        patterns. Each held-out trial ``y`` scores ``(y - m)' inv(S) b /
         sqrt(b' inv(S) b)`` per component, with ``m`` the training mean and
         ``b`` and ``S`` the fold's posterior-mean pattern and channel
         covariance, so scores are in units of the subject's trial noise (SD
-        about 1).
+        about 1). The slope priors are not used: with correlated codes they
+        would mix the patterns.
         ``condition`` names the column whose values stratify the folds and,
         with ``generalization=True``, group the train x test time scores.
 
@@ -352,9 +376,6 @@ class EncodingPipeline(ModelPipeline):
         parsed = parse_formula(formula, hierarchical=False)
         _validate_recompute(recompute, pooled=None)
         _validate_expression_arguments(condition, generalization)
-        priors = resolve_priors(
-            prior, classes=_subject_prior_classes(parsed), function="estimate_expression"
-        )
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -362,7 +383,7 @@ class EncodingPipeline(ModelPipeline):
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
         cv = {**self._cv, "seed": seed if self._cv["seed"] is None else self._cv["seed"]}
-        config = self._expression_config(parsed, condition, priors, cv, generalization, seed)
+        config = self._expression_config(parsed, condition, cv, generalization, seed)
         analysis_fingerprint, reset = check_analysis_settings(path, existing, config, recompute)
         initialize_subject_store(
             path,
@@ -370,7 +391,7 @@ class EncodingPipeline(ModelPipeline):
             seed=seed,
             config=config,
             fingerprint=analysis_fingerprint,
-            priors=priors_table(priors),
+            priors=None,
             reset=reset,
         )
         selection = self._subjects_to_fit(path, recompute, subject_tables=EXPRESSION_SUBJECT_TABLES)
@@ -384,10 +405,8 @@ class EncodingPipeline(ModelPipeline):
             fingerprints,
             parsed=parsed,
             condition=condition,
-            priors=priors,
             cv=cv,
             generalization=generalization,
-            seed=seed,
             n_jobs=n_jobs,
             progress=progress,
         )
@@ -536,33 +555,19 @@ class EncodingPipeline(ModelPipeline):
         *,
         parsed: Formula,
         condition: str,
-        priors: dict,
         cv: dict,
         generalization: bool,
-        seed: int,
         n_jobs: int,
         progress: bool,
     ) -> None:
         """Score each subject in ``subjects`` and save it in its own transaction."""
 
-        settings = FitSettings(
-            level="subject",
-            components=parsed.components,
-            random=(),
-            correlated=False,
-            condition=parsed.condition,
-            priors={name: priors[name] for name in _subject_prior_classes(parsed)},
-            bf_tests=(),
-            bf_method="draws",
-        )
         job = partial(
             _expression_job,
             self,
             formula=parsed,
-            settings=settings,
             condition=condition,
             cv=cv,
-            seed=seed,
             generalization=bool(generalization),
         )
         save_subjects(
@@ -580,7 +585,9 @@ class EncodingPipeline(ModelPipeline):
     def _base_config(self, analysis: str, seed: int) -> dict:
         return {**self._common_config(), "analysis": analysis, "seed": seed}
 
-    def _slope_config(self, analysis, parsed, priors, tests, bf_method, seed) -> dict:
+    def _slope_config(
+        self, analysis, parsed, priors, tests, bf_method, seed, n_steps=SAMPLER["n_steps"]
+    ) -> dict:
         config = self._base_config(analysis, seed)
         config.update(
             {
@@ -591,6 +598,7 @@ class EncodingPipeline(ModelPipeline):
                 "bf_method": bf_method,
                 "sampler": {
                     **_sampler_config(),
+                    "n_steps": n_steps,
                     "bf_draws": _BF_DRAWS,
                     "summary_draws": _SUMMARY_DRAWS,
                 },
@@ -599,18 +607,15 @@ class EncodingPipeline(ModelPipeline):
         )
         return config
 
-    def _expression_config(self, parsed, condition, priors, cv, generalization, seed) -> dict:
+    def _expression_config(self, parsed, condition, cv, generalization, seed) -> dict:
         config = self._base_config("expression", seed)
         config.update(
             {
                 "formula": parsed.text,
                 "condition": condition,
-                "prior": _prior_config(priors),
-                "prior_units": "µV per code SD",
+                "pattern_prior": "flat",
                 "cv": cv,
                 "generalization": bool(generalization),
-                "sampler": {**_sampler_config(), "summary_draws": _SUMMARY_DRAWS},
-                "interval": 0.95,
             }
         )
         return config
@@ -678,6 +683,38 @@ def _validate_bf_tests(bf_tests, allowed: set[str], function: str) -> tuple[str,
     if unknown:
         raise ValueError(f"{function}() has no bf_tests {unknown}; choose from {sorted(allowed)}.")
     return tests
+
+
+def _warn_correlation_bfs(tests: Sequence[str], bf_method: str) -> None:
+    """Warn that correlation BFs from draws are imprecise."""
+    if {"random_correlation", "population_correlation"} & set(tests) and bf_method == "draws":
+        warnings.warn(
+            "Correlation BFs from bf_method='draws' can overstate the evidence for a "
+            "correlation; use bf_method='bridge' for values you report.",
+            stacklevel=3,
+        )
+
+
+# Above this many correlated components (deviations with '|', or population
+# patterns with an lkj() prior), 2000 steps did not always settle the
+# correlations in a check on real EEG data.
+_SIMPLE_CORRELATED = 3
+
+
+def _warn_complex_model(n_correlated: int, n_steps: int) -> None:
+    """Warn that the sampler may need more steps for many correlated components."""
+    if n_correlated > _SIMPLE_CORRELATED:
+        warnings.warn(
+            f"With {n_correlated} correlated components, n_steps={n_steps} may not be "
+            "enough for the correlations to settle; rerun with n_steps=4000 and compare.",
+            stacklevel=3,
+        )
+
+
+def _validate_n_steps(n_steps) -> int:
+    if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)) or n_steps < 100:
+        raise ValueError("n_steps must be an integer of at least 100.")
+    return int(n_steps)
 
 
 def _validate_bf_method(bf_method: str) -> None:
@@ -811,16 +848,14 @@ def _expression_job(
     pipeline,
     subject: str,
     formula: Formula,
-    settings,
     *,
     condition: str,
     cv: dict,
-    seed: int,
     generalization: bool,
 ) -> dict:
     """Prepare and score one subject; errors are returned with the failing phase.
 
-    ``seed`` is the analysis seed; fold assignment uses the CV seed.
+    Fold assignment uses the CV seed.
     """
 
     phase = "preparation"
@@ -839,10 +874,8 @@ def _expression_job(
             design.codes,
             design.labels,
             design.conditions,
-            settings=settings,
             folds=cv["folds"],
             fold_seed=bin_seed(cv["seed"], "folds", subject),
-            seed=bin_seed(seed, subject),
             generalization=generalization,
         )
         times = prepared["time_bins"]["time"].to_numpy(dtype=int)
