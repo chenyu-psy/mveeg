@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -204,7 +205,7 @@ class EncodingPipeline(ModelPipeline):
         ``"population_correlation"`` (``lkj``, or ``constant(0)`` for independent
         population patterns). ``bf_tests`` chooses from ``"population"``,
         ``"random"``, ``"individual"``, ``"random_correlation"`` and
-        ``"population_correlation"`` (two components only); ``bf_method`` is
+        ``"population_correlation"``; ``bf_method`` is
         ``"draws"`` (from the full model's posterior) or ``"bridge"`` (fit each
         reduced model).
 
@@ -239,10 +240,6 @@ class EncodingPipeline(ModelPipeline):
                     "bf_tests 'population_correlation' needs two or more components and an "
                     "lkj() population_correlation prior."
                 )
-            if len(parsed.components) > 2:
-                raise ValueError(
-                    "bf_tests 'population_correlation' supports two components in this version."
-                )
         if {"random", "individual"} & set(tests) and not parsed.random:
             raise ValueError(
                 "bf_tests 'random' and 'individual' need subject deviations; add a "
@@ -254,6 +251,7 @@ class EncodingPipeline(ModelPipeline):
                 "least two components: write them as (a + b | subject), not '||'."
             )
         _validate_bf_method(bf_method)
+        _warn_correlation_bfs(tests, bf_method, len(parsed.components))
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -688,6 +686,25 @@ def _validate_bf_tests(bf_tests, allowed: set[str], function: str) -> tuple[str,
     if unknown:
         raise ValueError(f"{function}() has no bf_tests {unknown}; choose from {sorted(allowed)}.")
     return tests
+
+
+def _warn_correlation_bfs(tests: Sequence[str], bf_method: str, n_components: int) -> None:
+    """Warn where correlation BFs are known to be imprecise."""
+    if not {"random_correlation", "population_correlation"} & set(tests):
+        return
+    if bf_method == "draws":
+        warnings.warn(
+            "Correlation BFs from bf_method='draws' can overstate the evidence for a "
+            "correlation; use bf_method='bridge' for values you report.",
+            stacklevel=3,
+        )
+    if n_components > 3:
+        warnings.warn(
+            f"With {n_components} components, the sampler may not settle on the "
+            "correlations: correlation BFs and intervals can be off, also with "
+            "bf_method='bridge'.",
+            stacklevel=3,
+        )
 
 
 def _validate_bf_method(bf_method: str) -> None:

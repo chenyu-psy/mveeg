@@ -286,9 +286,9 @@ components in the subject term. It tests the deviation correlation (see
 [Consistency and similarity](#consistency-and-similarity-hierarchical)), not
 within-person similarity, which has no BF.
 
-`population_correlation` needs exactly two components in this version and an
-`lkj()` `population_correlation` prior. Like `population` similarity, it is
-about the overlap of topographies, not a shared process. Its precision is set
+`population_correlation` also tests one pair at a time with the other
+correlations free, and needs an `lkj()` `population_correlation` prior. Like
+`population` similarity, it is about the overlap of topographies, not a shared process. Its precision is set
 by the number of channels, not subjects: in a simulation with 80 subjects and
 28 channels, the correlation's interval was about [-.36, .40] while
 `population` similarity was [-.01, .08]. So it stays modest however many
@@ -326,6 +326,17 @@ it tests whether every subject shows some pattern.
 BFs beyond about ±10 log units are strong evidence with either method, but
 with `"draws"` their exact value is imprecise; use `"bridge"` when exact
 values matter. Only the models the requested tests need are fitted.
+
+Correlation BFs (`random_correlation`, `population_correlation`) need care,
+and both cases below give a warning:
+
+- With `"draws"` they can overstate the evidence for a correlation. In EEG
+  data with 80 subjects and five components, a pair whose bridge log BF was
+  0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
+- With more than three components, the sampler may not settle on the
+  correlations within its fixed run length, so their intervals can be too
+  narrow and their BFs off, with either method (bridge by about 0.3 log
+  units in that example).
 
 ## Consistency and similarity (hierarchical)
 

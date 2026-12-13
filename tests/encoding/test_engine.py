@@ -378,6 +378,36 @@ def test_population_correlation_bayes_factor_draws_match_bridge():
     assert draws == pytest.approx(bridge, abs=0.3)
 
 
+def test_population_correlation_bayes_factor_of_a_reordered_pair_matches_bridge():
+    # Three codes; codes 1 and 2 have overlapping population patterns, so testing
+    # that pair reorders the slopes and maps the draws to the new C-vine.
+    rng = np.random.default_rng(4)
+    S, n, p = 5, 300, 16
+    basis = np.linalg.qr(rng.normal(size=(p, 3)))[0].T
+    pop = 0.8 * np.stack([basis[0], basis[1], -0.7 * basis[1] + np.sqrt(1 - 0.49) * basis[2]])
+    Ys, Ls = [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 3))
+        x = (x - x.mean(0)) / x.std(0)
+        dev = 0.5 / np.sqrt(p) * rng.normal(size=(3, p))
+        Ys.append(x @ (pop + dev) + rng.normal(size=(n, p)))
+        Ls.append(x)
+    st = _stats(Ys, Ls, 3)[0]
+    spec = ModelSpec((True,) * 3, (True,) * 3, False, False, corr_sub=True, corr_pop=True)
+    full = Model(st, spec)
+    ev = integrate_bridge(full, seed=1)
+    draws = ev.draws[:: max(1, len(ev.draws) // 8000)]
+    for (a, b), sign in (((1, 2), 1), ((0, 2), -1)):
+        order = permuted_order(3, a, b)
+        perm = Model(permuted_stats(st, order), permuted_spec(spec, order))
+        reduced = FixedCorr(perm, "z10")
+        bridge = ev.log_ml - integrate_bridge(reduced, seed=2).log_ml
+        dp = permute_draws(full, perm, draws, order)
+        assert np.isfinite(perm.log_post(dp)).all()
+        assert -nested_log_bf(perm, dp, reduced) == pytest.approx(bridge, abs=0.3)
+        assert sign * bridge > 0
+
+
 def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
     codes = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2, 1.0]])
     basis = residual_basis(codes)

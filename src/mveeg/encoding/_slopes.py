@@ -265,26 +265,35 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             r01 = log_ml_ratio(f"pop{k}", Model(stats, _without(spec, k, pop=True)))
             r00 = log_ml_ratio(f"both{k}", Model(stats, _without(spec, k, pop=True, sub=True)))
             rows.append(_bf_row("individual", comp, None, r01 - r00))
-    if "random_correlation" in tests:
-        ids = [k for k, c in enumerate(comps) if c in settings.random]
+
+    def correlation_log_bf(prefix: str, a: int, b: int) -> float:
+        """log BF of a correlation of slopes a and b against 0.
+
+        The slopes are reordered so the pair comes first in the C-vine, where
+        partial correlation ``{prefix}10`` is their plain correlation.
+        """
+        order = permuted_order(K, a, b)
+        perm = Model(permuted_stats(stats, order), permuted_spec(spec, order))
+        reduced = FixedCorr(perm, f"{prefix}10")
+        key = {"y": "cor", "z": "popcor"}
+        if settings.bf_method == "draws":
+            dp = permute_draws(full, perm, draws, order)
+            lq = perm.log_post(dp)
+            ok = np.isfinite(lq)  # draws outside the reordered truncation box
+            return -nested_log_bf(perm, dp[ok], reduced, lq[ok])
+        ev = integrate_bridge(reduced, seed=bin_seed(seed, f"{key[prefix]}{a}{b}"))
+        return evidence.log_ml - ev.log_ml
+
+    pairs = {
+        "random_correlation": ("y", [k for k, c in enumerate(comps) if c in settings.random]),
+        "population_correlation": ("z", list(range(K))),
+    }
+    for test, (prefix, ids) in pairs.items():
+        if test not in tests:
+            continue
         for i, a in enumerate(ids):
             for b in ids[i + 1 :]:
-                order = permuted_order(K, a, b)
-                perm = Model(permuted_stats(stats, order), permuted_spec(spec, order))
-                reduced = FixedCorr(perm, "y10")
-                if settings.bf_method == "draws":
-                    dp = permute_draws(full, perm, draws, order)
-                    lq = perm.log_post(dp)
-                    ok = np.isfinite(lq)  # draws outside the reordered truncation box
-                    log_bf = -nested_log_bf(perm, dp[ok], reduced, lq[ok])
-                else:
-                    ev = integrate_bridge(reduced, seed=bin_seed(seed, f"cor{a}{b}"))
-                    log_bf = evidence.log_ml - ev.log_ml
-                rows.append(_bf_row("random_correlation", comps[a], comps[b], log_bf))
-    if "population_correlation" in tests:
-        # Two components: z10 is their correlation, so no reordering is needed.
-        log_bf = -log_ml_ratio("popcor", FixedCorr(full, "z10"))
-        rows.append(_bf_row("population_correlation", comps[0], comps[1], log_bf))
+                rows.append(_bf_row(test, comps[a], comps[b], correlation_log_bf(prefix, a, b)))
     return rows
 
 

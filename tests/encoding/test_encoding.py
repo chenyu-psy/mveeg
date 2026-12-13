@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import duckdb
 import mne
@@ -17,7 +18,7 @@ from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, logno
 from mveeg.encoding._engine import residual_basis
 from mveeg.encoding._expression import assign_folds, expression_filters
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
-from mveeg.encoding._pipeline import _prior_config
+from mveeg.encoding._pipeline import _prior_config, _warn_correlation_bfs
 from mveeg.encoding._prepare import build_design, parse_formula
 from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
 from mveeg.encoding._slopes import (
@@ -179,6 +180,59 @@ def test_constant_population_correlation_is_the_independent_model():
     assert fit_bin(*data, settings=fixed, **kwargs) == fit_bin(
         *data, settings=independent, **kwargs
     )
+
+
+def test_correlation_bfs_for_every_pair_of_three_components():
+    rng = np.random.default_rng(5)
+    S, n, p = 4, 200, 8
+    beta = rng.normal(size=(3, p))
+    beta[2] = -0.9 * beta[1] + 0.4 * rng.normal(size=p)  # b and c overlap strongly
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 3))
+        x = (x - x.mean(0)) / x.std(0)
+        y = x @ (beta + 0.3 * rng.normal(size=(3, p))) + rng.normal(size=(n, p))
+        y = y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    priors = {
+        "population": lognormal(),
+        "random": lognormal(),
+        "random_correlation": lkj(),
+        "population_correlation": lkj(),
+    }
+    settings = FitSettings(
+        level="hierarchical",
+        components=("a", "b", "c"),
+        random=("a", "b", "c"),
+        correlated=True,
+        condition=None,
+        priors=priors,
+        bf_tests=("random_correlation", "population_correlation"),
+        bf_method="draws",
+    )
+    rows = fit_bin(*data, settings=settings, scale=np.ones(3), seed=6)["bayes_factors"]
+    pairs = {(r["test"], r["component"], r["component_b"]): r["log_bf"] for r in rows}
+    for test in ("random_correlation", "population_correlation"):
+        assert {k[1:] for k in pairs if k[0] == test} == {("a", "b"), ("a", "c"), ("b", "c")}
+    assert pairs["population_correlation", "b", "c"] > 2
+
+
+def test_correlation_bfs_warn_with_draws_and_more_than_three_components():
+    with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
+        _warn_correlation_bfs(["random_correlation"], "draws", 2)
+    with pytest.warns(UserWarning, match="With 4 components") as record:
+        _warn_correlation_bfs(["population_correlation"], "bridge", 4)
+    assert len(record) == 1
+    with pytest.warns(UserWarning) as record:
+        _warn_correlation_bfs(["random_correlation"], "draws", 5)
+    assert len(record) == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_correlation_bfs(["random_correlation"], "bridge", 3)
+        _warn_correlation_bfs(["population", "random"], "draws", 5)
 
 
 # ---------------------------------------------------------------------------
@@ -542,20 +596,21 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
     file = tmp_path / "hierarchical.duckdb"
     pipeline = _pipeline(dataset)
-    pipeline.estimate_hierarchical_slopes(
-        formula="a + b + (a + b | subject) + (1 | condition)",
-        prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
-        bf_tests=[
-            "population",
-            "random",
-            "individual",
-            "random_correlation",
-            "population_correlation",
-        ],
-        file=file,
-        seed=5,
-        progress=False,
-    )
+    with pytest.warns(UserWarning, match="bf_method='draws'"):
+        pipeline.estimate_hierarchical_slopes(
+            formula="a + b + (a + b | subject) + (1 | condition)",
+            prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
+            bf_tests=[
+                "population",
+                "random",
+                "individual",
+                "random_correlation",
+                "population_correlation",
+            ],
+            file=file,
+            seed=5,
+            progress=False,
+        )
     expected = {
         "patterns_population",
         "patterns_subjects",
@@ -677,7 +732,6 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
             },
             "lkj",
         ),
-        ({"formula": "a + b + c", "bf_tests": ["population_correlation"]}, "two components"),
     ]
     for arguments, message in cases:
         with pytest.raises(ValueError, match=message):
