@@ -27,6 +27,7 @@ from ._engine import (
     permuted_spec,
     permuted_stats,
     pooled_noise_sd,
+    posterior_draws,
     residual_basis,
 )
 from ._engine import consistency as consistency_draws
@@ -162,6 +163,34 @@ def fit_bin(
         rows["similarity"] = _similarity(full, summary_draws, settings, seed)
         rows["noise_scales"] = [{"subject": s, "scale": float(v)} for s, v in enumerate(sigma)]
     return rows
+
+
+def fit_patterns(
+    A: np.ndarray, B: np.ndarray, C: np.ndarray, n: int, *, settings: FitSettings, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Posterior means of one subject's slope patterns and channel covariance in one bin.
+
+    The subject model of ``estimate_subject_slopes()`` (same formula grammar
+    and prior), fitted to ``A`` (m, m), ``B`` (m, p), ``C`` (p, p) in µV.
+    Returns the patterns (K, p) per code SD and E[Sigma] (p, p) in µV², both
+    exact mixtures over the posterior draws of the pattern sizes.
+    """
+
+    A, B, C, n = A[None], B[None], C[None], np.array([n])
+    noise = pooled_noise_sd(A, B, C, n)
+    K = len(settings.components)
+    stats = BinStats(A, B, C[0], int(n[0] - 1), K)
+    full = Model(stats, _full_spec(settings, noise))
+    draws = posterior_draws(full, seed=seed)
+    draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
+    p = B.shape[2]
+    pattern, quad = np.zeros((K, p)), np.zeros((p, p))
+    for chunk in np.array_split(draws, max(1, len(draws) // _CHUNK)):
+        mom = full.solve(chunk, moments=True)
+        pattern += mom["mu_pop"][:, :K].sum(0)
+        quad += mom["quad"].sum(0)
+    # Sigma | y, sizes is inverse-Wishart(Q, n_eff): E[Sigma] = Q / (n_eff - p - 1).
+    return pattern / len(draws), quad / len(draws) / (stats.n_eff - p - 1)
 
 
 def _full_spec(settings: FitSettings, noise: float) -> ModelSpec:

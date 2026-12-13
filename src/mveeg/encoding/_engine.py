@@ -478,25 +478,9 @@ def ess_1d(x: np.ndarray) -> float:
     return float(x.size / tau)
 
 
-def integrate_bridge(
-    model,
-    n_walkers: int | None = None,
-    n_steps: int = SAMPLER["n_steps"],
-    n_prop: int = SAMPLER["n_proposals"],
-    seed: int = 0,
-) -> Evidence:
-    """log p(y | M) by ensemble MCMC + bridge sampling (as R's bridgesampling).
-
-    Draws from the posterior over log variances (and atanh correlations), then
-    a multivariate normal fitted to the first half of the retained draws is the
-    bridge density; the second half and n_prop normal draws give the
-    Meng-Wong estimate, and the halves are swapped and averaged.
-    """
+def _sample(model, rng, n_walkers, n_steps):
+    """Optimizer starts, then the ensemble sampler; returns chain, log posterior, walkers."""
     d = model.dim
-    if d == 0:
-        val = float(model.log_post(np.zeros((1, 0)))[0])
-        return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
-    rng = np.random.default_rng(seed)
     W = n_walkers or max(4 * d, 24)
     W += W % 2
     lo = np.where(model.is_corr, -CORR_BOUND + 0.01, LOG_VAR_BOUNDS[0] + 0.1)
@@ -538,6 +522,41 @@ def integrate_bridge(
         rng,
         reset_at=(n_steps // 16, n_steps // 8, n_steps // 4, 3 * n_steps // 8),
     )
+    return chain, lps, W
+
+
+def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
+    """Posterior draws of the sampled parameters, without the marginal likelihood.
+
+    The same sampler as ``integrate_bridge``; the first half of the steps is
+    warm-up. Used where only posterior summaries are needed.
+    """
+    if model.dim == 0:
+        return np.zeros((1, 0))
+    chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
+    return chain[n_steps // 2 :].reshape(-1, model.dim)
+
+
+def integrate_bridge(
+    model,
+    n_walkers: int | None = None,
+    n_steps: int = SAMPLER["n_steps"],
+    n_prop: int = SAMPLER["n_proposals"],
+    seed: int = 0,
+) -> Evidence:
+    """log p(y | M) by ensemble MCMC + bridge sampling (as R's bridgesampling).
+
+    Draws from the posterior over log variances (and atanh correlations), then
+    a multivariate normal fitted to the first half of the retained draws is the
+    bridge density; the second half and n_prop normal draws give the
+    Meng-Wong estimate, and the halves are swapped and averaged.
+    """
+    d = model.dim
+    if d == 0:
+        val = float(model.log_post(np.zeros((1, 0)))[0])
+        return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
+    rng = np.random.default_rng(seed)
+    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
     start = n_steps // 2  # first half is warm-up
     keep = chain[start:]
     ess = np.array([ess_1d(keep[..., j]) for j in range(d)])

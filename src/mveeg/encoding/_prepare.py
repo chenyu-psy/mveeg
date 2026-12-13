@@ -9,10 +9,13 @@ import numpy as np
 import pandas as pd
 
 from .._analysis.trials import base_trial_mask, drop_redundant_subject_alias
+from .._values import is_value_list, value_list
 
 DEFAULT_DROP_TYPES = ("eog", "eyegaze", "pupil", "misc")
 # Identity columns cannot name a condition: subjects are grouped by "subject".
 _IDENTITY = {"subject_index", "epoch_index"}
+# Columns that expression adds to its trials table.
+RESERVED_EXPRESSION_COLUMNS = {"fold"}
 
 
 @dataclass(frozen=True)
@@ -243,6 +246,63 @@ def select_trials(
         raise ValueError("No trials remain after trial selection.")
     rows = np.flatnonzero(mask)
     return metadata.loc[mask].reset_index(drop=True).copy(), rows
+
+
+def validate_expression_only(
+    expression_only: Mapping[str, Sequence[object]] | None,
+) -> dict[str, list[object]]:
+    """Validate the columns and values of trials that are scored but never fitted."""
+
+    rules = {}
+    for column, values in (expression_only or {}).items():
+        if not isinstance(column, str) or column.strip() == "":
+            raise ValueError("expression_only keys must be non-empty metadata column names.")
+        if isinstance(values, str) or not is_value_list(values):
+            raise TypeError("expression_only values must be lists or arrays of values.")
+        rules[column] = list(value_list(values))
+    return rules
+
+
+def validate_segments(segments: Mapping[str, Sequence[float]] | None) -> dict[str, list[float]]:
+    """Validate named ``(start, end)`` time segments in ms."""
+
+    if segments is None:
+        return {}
+    if not isinstance(segments, Mapping):
+        raise TypeError("segments must be a dict from segment name to (start, end) in ms.")
+    out = {}
+    for name, bounds in segments.items():
+        if not isinstance(name, str) or name.strip() == "":
+            raise ValueError("segment names must be non-empty strings.")
+        if isinstance(bounds, str) or not is_value_list(bounds) or len(bounds) != 2:
+            raise ValueError(f"segment {name!r} must be (start, end) in ms.")
+        start, end = (float(bound) for bound in bounds)
+        if not (np.isfinite(start) and np.isfinite(end) and start < end):
+            raise ValueError(f"segment {name!r} needs finite start < end in ms.")
+        out[name] = [start, end]
+    return out
+
+
+def expression_labels(
+    metadata: pd.DataFrame, *, condition: str, expression_only: dict[str, list[object]]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Condition label of every selected trial and whether it enters model fitting."""
+
+    for column in (condition, *expression_only):
+        if column not in metadata.columns:
+            raise ValueError(f"Column {column!r} is missing after transform_metadata.")
+    collisions = sorted(RESERVED_EXPRESSION_COLUMNS.intersection(metadata.columns))
+    if collisions:
+        raise ValueError(f"Metadata uses reserved expression columns: {collisions}.")
+    labels = metadata[condition].to_numpy(dtype=object)
+    if pd.isna(labels).any():
+        raise ValueError(f"Column {condition!r} has missing values.")
+    training = np.ones(len(metadata), dtype=bool)
+    for column, values in expression_only.items():
+        training &= ~metadata[column].isin(values).to_numpy()
+    if not training.any():
+        raise ValueError("expression_only leaves no trials to fit.")
+    return labels, training
 
 
 @dataclass(frozen=True)

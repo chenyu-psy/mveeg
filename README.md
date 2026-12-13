@@ -17,7 +17,7 @@ parts your study needs.
   review.
 - Run multivariate decoding with temporal generalization, or Bayesian encoding
   models that estimate population and per-subject EEG patterns with Bayes
-  factors.
+  factors and score each trial's expression of those patterns.
 - Keep trial IDs, metadata, and processing settings together from preparation
   to results.
 

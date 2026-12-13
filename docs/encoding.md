@@ -15,12 +15,19 @@ Two analyses share one model and one formula grammar:
   per-participant estimates, for example to screen participants or for
   individual-level analyses.
 
+Pattern expression builds on the subject model:
+
+- `estimate_expression()` scores every trial on its subject's patterns,
+  cross-validated, to show how strongly each condition expresses a pattern.
+- `test_hypothesis()` tests a comparison of conditions on those scores across
+  subjects.
+
 ## Lifecycle
 
 `encoding.init_pipeline()` binds an analysis to one prepared or preprocessed
 mveeg dataset root. Initialization validates the manifest but does not load
 EEG data. The setup methods only record settings; the `estimate_*` call loads
-the data, fits, and writes one DuckDB file. Both `estimate_*` methods return
+the data, fits, and writes one DuckDB file. The `estimate_*` methods return
 `None`.
 
 ```python
@@ -63,10 +70,10 @@ Codes must be finite in every selected trial.
 removes requested channels. Each time bin is fitted separately. EEG enters the
 model in µV; neither channels nor codes need to be standardized by the user.
 
-Releases before 0.5.0 had `setup_model()`, `setup_cv()` and `encode()`
-(ridge or orthogonal fits and held-out pattern expression). They are removed
-without replacement in 0.5.0; pattern expression returns in a later release.
-Analyses that need expression stay on mveeg 0.4.
+Releases before 0.5.0 had `setup_model()` and `encode()` (ridge or
+orthogonal fits). They are removed in 0.5.0: slopes replace the fits, and
+`estimate_expression()` replaces held-out expression. `setup_cv()` remains and
+configures the cross-validation of expression.
 
 ## The model
 
@@ -348,6 +355,148 @@ for per-participant BFs. Its limits:
 The two files use the same table names for the same content
 (`patterns_subjects` has the same columns in both).
 
+## Pattern expression
+
+Expression shows how strongly each trial, and so each condition, carries a
+component's pattern. Patterns come from the subject model and are always
+cross-validated, so a trial is never scored by a model that saw it.
+
+```python
+pipeline.setup_cv(folds=5, seed=None, expression_only={})
+pipeline.estimate_expression(
+    formula="color + number + load + (1 | label)",
+    condition="label",
+    prior=None,
+    generalization=False,
+    file="results/expression.duckdb",
+    recompute="never",
+    seed=None,
+    n_jobs=4,
+    progress=True,
+)
+```
+
+In each fold, the subject model of `estimate_subject_slopes()` (same formula,
+same `component` and `condition` priors) is fitted to the other folds' trials
+in every bin. Its posterior-mean pattern `b` and channel covariance `S` give
+each held-out trial `y` the score
+
+```text
+expression = (y - m)' inv(S) b / sqrt(b' inv(S) b)
+```
+
+with `m` the training trials' mean. Weighting channels by `inv(S)` uses the
+noise covariance, so channels with correlated noise do not count twice. The
+score is in units of the subject's trial noise: trial-to-trial noise has an SD
+of about 1 for every subject, and a condition mean of 0.3 means the pattern
+is present at 0.3 noise SDs relative to the average trial.
+
+`condition` names the column of conditions. Folds are stratified by it (every
+fold contains every condition), `generalization=True` groups the train x test
+time scores by it, and `test_hypothesis()` compares its conditions. Every
+condition that enters fitting needs at least `folds` trials per subject.
+
+`setup_cv()` sets the number of `folds`, the fold `seed` (`None` uses the
+analysis seed) and `expression_only`: trials that are scored but never fitted,
+for example conditions whose codes are undefined,
+`expression_only={"probe_cond": ["SS4/MIXED-COLOR", "SS4/MIXED-NUMBER"]}`.
+Their codes need not be finite.
+
+Cross-validation matters for any comparison that involves the component's own
+code: scoring the training trials would make conditions with a high code look
+more expressive by construction.
+
+With `generalization=True`, the model trained at each time bin also scores
+held-out trials at every other bin; `generalization_subjects` keeps the mean
+score per condition, so no extra per-trial rows are stored.
+
+**Figures.** Condition means are plain averages of the scores; compute them
+downstream, for example per subject and condition with a within-subject
+interval. They need no model.
+
+## Hypotheses on expression
+
+`test_hypothesis()` reads the scores of `estimate_expression()` from the file,
+fits one model per hypothesis, and returns a data frame; it saves nothing and
+does not reload EEG.
+
+```python
+pipeline.test_hypothesis(
+    name="load_by_color_count",
+    component="load",
+    hypothesis="color_count = 0",
+    formula="color_count",
+    by="setsize",
+    file="results/expression.duckdb",
+)
+```
+
+`hypothesis` compares a linear combination with 0 using `=`, `>` or `<`, for
+example `"COLOR - NUMBER > 0"`. Names that are not plain identifiers, such as
+`` `2C0N` `` or the numeric level `` `2` ``, go in backticks. The names are
+
+- levels of `factor` (the condition column by default): conditions sharing a
+  level are averaged with equal weight, and the weights must sum to 0,
+  because each subject's overall score level carries no information; or
+- with `formula`, terms of a regression of the condition means on
+  condition-level columns (conditions weighted equally), for example
+  `formula="color_count"` and `"color_count = 0"` for the slope on color
+  count.
+
+`by` repeats the test within each level of one or more columns, and
+`conditions` restricts it to some conditions. Columns used by a hypothesis
+must be constant within each condition and must exist in `transform_metadata()`
+when `estimate_expression()` runs: the test reads the `trials` table saved
+then. Expression-only conditions can be compared like any other.
+
+Every time bin, or every segment of `segments`, gets its own model:
+
+```python
+segments={"early": (100, 300), "delay": (500, 1300)}  # ms
+```
+
+Each trial's scores are averaged over the bins whose centers lie in the
+segment, and the segments replace the bins in the output. Choose segments
+before looking at the results.
+
+**The model.** For one bin and one `by` group, the trials of the conditions
+with nonzero weight are modeled as
+
+```text
+expression = subject intercept + (effect + subject deviation) x contrast
+             + condition differences outside the contrast + noise
+```
+
+`effect` is the hypothesis's value, for example the difference COLOR - NUMBER
+or the color-count slope, in units of trial noise. Subject deviations let
+people differ in the effect; the condition term (with three or more
+conditions) absorbs condition differences the hypothesis does not describe.
+Unequal trial counts are handled at the trial level. As in the slopes, each
+subject is in their own noise units.
+
+**Results.** One row per bin (`time`) or segment (`segment`) and `by` level
+with columns `hypothesis` (the `name`), `component`, the `by` columns,
+`estimate`, `lo`, `hi` (posterior mean and 95% interval of the effect),
+`log_bf` and `probability`:
+
+- `=` gives the natural-log BF of an effect versus none, with the subject
+  deviations kept in both models, so people may still differ around an
+  average of 0. Positive values favor an effect; `probability` is empty.
+- `>` and `<` give `probability`, the posterior probability of the
+  hypothesis, and `log_bf`, the log ratio of the probabilities of the
+  hypothesis and its opposite.
+
+Test hypotheses only where the slopes show the pattern (for example, the
+`individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are
+noise.
+
+**Priors.** The classes are `population` (the effect), `random` (SD of the
+subject deviations) and `condition`, with the defaults of the slopes, in µV
+per SD of the contrast code. They are converted to the score scale in every
+bin with the subjects' channel noise SDs (`channel_noise_subjects`). Small
+effects are pulled toward 0, so near 0 the intervals are somewhat narrower
+than a t interval across subjects.
+
 ## Execution, recompute and seeds
 
 `estimate_subject_slopes()` saves subjects one at a time, each in one
@@ -360,7 +509,8 @@ transaction, with the same rules as decoding:
 - `"all"` refits every subject and may reset an incompatible configuration.
 
 `n_jobs` fits subjects in parallel. A failure records its reason in
-`subjects`, without partial rows, and stops the run.
+`subjects`, without partial rows, and stops the run. `estimate_expression()`
+follows the same rules; changing `setup_cv()` changes its settings.
 
 `estimate_hierarchical_slopes()` treats the fit as one unit, reused or
 refitted whole and written in one transaction: if anything fails, nothing is
@@ -371,28 +521,31 @@ the subject set or any subject's data changed. `"all"` always refits.
 keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
-For both functions, changed settings (formula, prior, `bf_tests`,
-`bf_method`, trial selection, epoch preparation or seed) raise an error unless
+For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
+`bf_method`, `condition`, CV, `generalization`, trial selection, epoch
+preparation or seed) raise an error unless
 `recompute="all"` or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.
 
 ## DuckDB tables
 
-Both files are long format with natural-log BFs, 95% posterior intervals
+All files are long format with natural-log BFs, 95% posterior intervals
 (`lo`, `hi`), patterns in µV per original code unit, and no posterior draws.
 `time` is the bin center in milliseconds; channels are named, and
 `channels(channel, x, y)` gives plotting coordinates to join any pattern table.
 Tables named `<thing>_population` hold population-level results and
 `<thing>_subjects` one row per subject; the same name means the same columns
-in both files. BF tables exist only for requested tests.
+in every file. BF tables exist only for requested tests.
 
-Supporting tables (both files):
+Supporting tables (all files):
 
 - `analysis(schema_version, mveeg_version, seed, config, fingerprint, created, updated)`;
   `config` holds the formula, full prior, BF settings, sampler settings and
   seed
 - `subjects(subject_index, status, fingerprint, reason, updated)`
-- `trials(subject_index, epoch_index, <post-transform metadata>)`
+- `trials(subject_index, epoch_index, <post-transform metadata>)`; the
+  expression file inserts `fold` (1 to `folds`, the fold that scored the
+  trial) after `epoch_index`
 - `predictors(predictor, role)`, `role` is `component` or `condition` (the
   condition column)
 - `channels(channel, x, y)`
@@ -424,8 +577,23 @@ Subject file (`estimate_subject_slopes()`):
 | `diagnostics_subjects` | subject_index, time, parameter, effective_draws, half_split |
 | `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
 
+Expression file (`estimate_expression()`):
+
+| Table | Columns |
+| --- | --- |
+| `expression_subjects` | subject_index, epoch_index, time, component, expression |
+| `generalization_subjects` | subject_index, condition, component, train_time, test_time, expression, n_trials |
+| `channel_noise_subjects` | subject_index, time, noise_sd, n_channels |
+| `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
+
 Details:
 
+- **Expression.** `expression_subjects` has one held-out score per trial,
+  bin and component. `generalization_subjects` (only with
+  `generalization=True`) is the mean score of a condition's `n_trials`
+  trials when the model trained at `train_time` scores `test_time`.
+  `channel_noise_subjects` is the subject's channel noise SD in µV (RMS over
+  channels) per bin, from all training trials.
 - **Patterns.** `patterns_population` is in µV per code unit at the average
   noise level (geometric mean over subjects). `patterns_subjects` and
   `deviations_subjects` are in each subject's own µV: a subject's pattern is
@@ -467,9 +635,9 @@ and channel-coordinate rules are documented once in the
 
 Record shared exclusions once after preprocessing and manual review with
 `prep.open_pipeline(dataset).select_subjects(exclude={"4001": "Poor signal"})`.
-Both functions read the saved exclusions on every run; excluded subjects
-remain in `subject_indices` but are skipped before loading or fitting. In the
-subject file, their results are kept with `recompute="never"` and deleted with
+Every `estimate_*` method reads the saved exclusions on every run; excluded
+subjects remain in `subject_indices` but are skipped before loading or
+fitting. In the subject and expression files, their results are kept with `recompute="never"` and deleted with
 `"changed"` or `"all"`. In the hierarchical file, a changed subject set
 refits the pooled model with `"changed"` or `"all"`. See
 [the review workflow](quality.md#subject-selection-after-review) and

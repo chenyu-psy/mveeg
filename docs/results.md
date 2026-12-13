@@ -12,7 +12,7 @@ Each `analysis` table contains separate columns:
 - `mveeg_version`, the package version that created the analysis.
 
 Decoding result schema is currently 2 and Encoding result schema is currently
-2 (mveeg 0.5.0, Bayesian slopes). Schema versions change only for incompatible
+2 (mveeg 0.5.0, Bayesian slopes and expression). Schema versions change only for incompatible
 stored-format changes. An Encoding file of another schema must be written to a
 new file or replaced with `recompute="all"`.
 
@@ -37,8 +37,9 @@ result unchanged.
 ## Trials and fixed tables
 
 `trials` always begins with `subject_index, epoch_index` followed by the
-analysis-specific role columns (Encoding has none). Remaining experimental metadata is dynamic and
-preserves its post-transform order. Decoding may restrict these dynamic columns
+analysis-specific role columns (Encoding expression files add `fold`; slope
+files have none). Remaining experimental metadata is dynamic and preserves
+its post-transform order. Decoding may restrict these dynamic columns
 with `store_metadata`; the fixed identity and role columns remain unchanged.
 Column types follow the dataset's [trial table](dataset.md#trial-table). Before
 fitting each subject, encoding and decoding check its trial rows against the
@@ -55,9 +56,10 @@ trip, so dtype differences and float rounding are ignored. Channels are matched
 by name, so subjects may store them in a different order.
 
 See [Decoding](decoding.md) and [Encoding](encoding.md#duckdb-tables) for
-their full tables. Encoding writes two kinds of files: per-subject results from
-`estimate_subject_slopes()` and one pooled result from
-`estimate_hierarchical_slopes()`. Table names ending in `_population` hold
+their full tables. Encoding writes three kinds of files: per-subject results
+from `estimate_subject_slopes()`, one pooled result from
+`estimate_hierarchical_slopes()`, and per-subject trial scores from
+`estimate_expression()`. Table names ending in `_population` hold
 population-level results and names ending in `_subjects` one row per subject.
 
 ## Channel coordinates
