@@ -670,6 +670,7 @@ def _prior_config(priors: dict) -> dict:
 def _sampler_config() -> dict:
     return {
         **SAMPLER,
+        "steps": "max(min_steps, steps_per_parameter x parameters)",
         "walkers": "max(4 x parameters, 24)",
         "warm_up": "first half of the steps",
         "optimizer_starts": 3,

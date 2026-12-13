@@ -41,7 +41,21 @@ LOG_VAR_BOUNDS = (-35.0, 6.0)
 # Partial correlations are sampled on the atanh scale within |atanh z| <= 4.
 CORR_BOUND = 4.0
 # Internal integrator settings (recorded in the analysis configuration).
-SAMPLER = {"method": "ensemble_stretch_bridge", "n_steps": 1000, "n_proposals": 5000}
+SAMPLER = {
+    "method": "ensemble_differential_evolution_bridge",
+    "min_steps": 1000,
+    "steps_per_parameter": 100,
+    "n_proposals": 5000,
+}
+
+
+def default_steps(dim: int) -> int:
+    """Sampler steps for a model with ``dim`` sampled parameters.
+
+    Correlated subject deviations of four or five components (20-30
+    parameters) need 2000-3000 steps before the correlations settle.
+    """
+    return max(SAMPLER["min_steps"], SAMPLER["steps_per_parameter"] * dim)
 
 
 @dataclass
@@ -434,15 +448,19 @@ class Evidence:
     n_walkers: int
 
 
-def _stretch_mcmc(log_post, init, n_steps, rng, a=2.0, reset_at=()):
-    """Affine-invariant ensemble sampler (Goodman & Weare 2010), vectorized.
+def _ensemble_mcmc(log_post, init, n_steps, rng, reset_at=()):
+    """Ensemble sampler with differential-evolution moves, vectorized.
+
+    Each half of the walkers moves by gamma times the difference of two walkers
+    from the other half (ter Braak 2006; emcee's ``DEMove``), with gamma =
+    2.38 / sqrt(2 d) and gamma = 1 every tenth step. In the correlated models
+    these moves settle several times faster than affine-invariant stretch moves.
 
     init (W, d) walkers inside the support. Returns chain (n_steps, W, d) and
     log posterior (n_steps, W). At each step in reset_at (warm-up only), walkers
     far below the ensemble median are moved onto randomly chosen walkers from
     the upper half: a walker left on a low plateau (e.g. a variance at ~0) can
-    stay there for thousands of steps because stretch moves never jump more
-    than halfway towards a partner.
+    stay there for thousands of steps.
     """
     W, d = init.shape
     x = init.copy()
@@ -450,6 +468,7 @@ def _stretch_mcmc(log_post, init, n_steps, rng, a=2.0, reset_at=()):
     chain = np.empty((n_steps, W, d))
     lps = np.empty((n_steps, W))
     half = W // 2
+    gamma0 = 2.38 / np.sqrt(2 * d)
     for t in range(n_steps):
         if t in reset_at:
             med = np.median(lp)
@@ -463,15 +482,16 @@ def _stretch_mcmc(log_post, init, n_steps, rng, a=2.0, reset_at=()):
                 ok = np.isfinite(lp_new)  # jitter outside the support: copy exactly
                 new[~ok], lp_new[~ok] = x[pick[~ok]], lp[pick[~ok]]
                 x[low], lp[low] = new, lp_new
+        gamma = 1.0 if t % 10 == 9 else gamma0
         for s in (slice(0, half), slice(half, W)):
-            other = slice(half, W) if s.start == 0 else slice(0, half)
-            n_s = x[s].shape[0]
-            partners = x[other][rng.integers(0, x[other].shape[0], n_s)]
-            z = ((a - 1) * rng.random(n_s) + 1) ** 2 / a
-            prop = partners + z[:, None] * (x[s] - partners)
+            other = x[slice(half, W) if s.start == 0 else slice(0, half)]
+            n_s, n_o = x[s].shape[0], other.shape[0]
+            i = rng.integers(0, n_o, n_s)
+            j = (i + rng.integers(1, n_o, n_s)) % n_o  # a second, different partner
+            g = gamma * (1 + 0.1 * rng.normal(size=n_s))
+            prop = x[s] + g[:, None] * (other[i] - other[j]) + 1e-5 * rng.normal(size=(n_s, d))
             lp_prop = log_post(prop)
-            log_acc = (d - 1) * np.log(z) + lp_prop - lp[s]
-            acc = np.log(rng.random(n_s)) < log_acc
+            acc = np.log(rng.random(n_s)) < lp_prop - lp[s]
             xs, lps_s = x[s], lp[s]
             xs[acc], lps_s[acc] = prop[acc], lp_prop[acc]
             x[s], lp[s] = xs, lps_s
@@ -560,7 +580,7 @@ def _sample(model, rng, n_walkers, n_steps):
     init = np.clip(init, lo + 1e-3, hi - 1e-3)
     ok = np.isfinite(model.log_post(init))
     init[~ok] = res.x
-    chain, lps = _stretch_mcmc(
+    chain, lps = _ensemble_mcmc(
         model.log_post,
         init,
         n_steps,
@@ -570,7 +590,7 @@ def _sample(model, rng, n_walkers, n_steps):
     return chain, lps, W
 
 
-def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
+def posterior_draws(model, n_steps: int | None = None, seed: int = 0) -> np.ndarray:
     """Posterior draws of the sampled parameters, without the marginal likelihood.
 
     The same sampler as ``integrate_bridge``; the first half of the steps is
@@ -578,6 +598,7 @@ def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> 
     """
     if model.dim == 0:
         return np.zeros((1, 0))
+    n_steps = n_steps or default_steps(model.dim)
     chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
     return chain[n_steps // 2 :].reshape(-1, model.dim)
 
@@ -585,7 +606,7 @@ def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> 
 def integrate_bridge(
     model,
     n_walkers: int | None = None,
-    n_steps: int = SAMPLER["n_steps"],
+    n_steps: int | None = None,
     n_prop: int = SAMPLER["n_proposals"],
     seed: int = 0,
 ) -> Evidence:
@@ -600,6 +621,7 @@ def integrate_bridge(
     if d == 0:
         val = float(model.log_post(np.zeros((1, 0)))[0])
         return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
+    n_steps = n_steps or default_steps(d)
     rng = np.random.default_rng(seed)
     chain, lps, W = _sample(model, rng, n_walkers, n_steps)
     start = n_steps // 2  # first half is warm-up

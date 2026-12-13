@@ -99,9 +99,10 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
-sampled. The sampler is an ensemble MCMC followed by bridge sampling, the same
-for every fit. Its settings (1000 steps, 5000 bridge proposals, three
-optimizer starts) are internal and recorded in `analysis.config`.
+sampled. The sampler is an ensemble MCMC (differential-evolution moves)
+followed by bridge sampling, the same for every fit. Its settings (100 steps
+per sampled parameter and at least 1000, 5000 bridge proposals, three optimizer
+starts) are internal and recorded in `analysis.config`.
 
 ### Pooling
 

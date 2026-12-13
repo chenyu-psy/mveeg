@@ -450,7 +450,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["n_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
+    assert config["sampler"]["min_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
