@@ -111,7 +111,7 @@ The two functions differ only in how subjects are combined:
 | --- | --- | --- |
 | Pooling | none: each subject alone | partial: subjects inform each other |
 | Population patterns | not estimated | estimated with uncertainty |
-| Population BFs | none | `population`, `random`, `individual`, `random_correlation` |
+| Population BFs | none | `population`, `random`, `individual`, `random_correlation`, `population_correlation` |
 | Per-subject BF | `component` | none |
 | Saved | one subject at a time | one result for all subjects |
 
@@ -277,6 +277,7 @@ keeps all its terms.
 | `random` | M11 vs M10 | Do people differ from the shared pattern (BF for the SD of subject deviations)? |
 | `individual` | M01 vs M00 | Do people have patterns at all, shared or not? |
 | `random_correlation` | free vs 0 | Do people's deviations from two population patterns correlate (`\|` only)? |
+| `population_correlation` | `lkj` vs `constant(0)` | Is the correlation of the two population patterns different from 0? |
 
 `random` and `individual` are computed for components with subject
 deviations and need a subject term. `random_correlation` tests one pair at a
@@ -284,6 +285,14 @@ time with the other correlations free, and needs `|` with at least two
 components in the subject term. It tests the deviation correlation (see
 [Consistency and similarity](#consistency-and-similarity-hierarchical)), not
 within-person similarity, which has no BF.
+
+`population_correlation` needs exactly two components in this version and an
+`lkj()` `population_correlation` prior. Like `population` similarity, it is
+about the overlap of topographies, not a shared process. Its precision is set
+by the number of channels, not subjects: in a simulation with 80 subjects and
+28 channels, the correlation's interval was about [-.36, .40] while
+`population` similarity was [-.01, .08]. So it stays modest however many
+subjects there are; read overlap from `population` similarity.
 
 **Reading `population` next to `individual`.** `population` asks whether the
 average person shows the pattern; `individual` asks whether people show
@@ -310,7 +319,8 @@ it tests whether every subject shows some pattern.
   BF from its posterior draws. Against the exact method, errors were below
   0.4 log units where |log BF| < 5.
 - `"bridge"` fits each reduced model with bridge sampling (for
-  `random_correlation`, the model with that correlation fixed at 0). It is
+  `random_correlation` and `population_correlation`, the model with that
+  correlation fixed at 0). It is
   several times slower.
 
 BFs beyond about ±10 log units are strong evidence with either method, but
@@ -641,7 +651,7 @@ Details:
 - **Similarity.** `measure` is `population`, `within_person` or
   `random_correlation`; the last two only with `|`.
 - **BFs.** `test` is a requested test name; `component_b` is set only for
-  `random_correlation`.
+  `random_correlation` and `population_correlation`.
 - **Diagnostics.** One row per sampled parameter, named `class[predictor]`
   (for example `population[color]`, `random_correlation[color,number]`).
   `effective_draws` is the effective number of posterior draws;

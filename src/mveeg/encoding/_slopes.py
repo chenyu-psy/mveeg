@@ -281,6 +281,10 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
                     ev = integrate_bridge(reduced, seed=bin_seed(seed, f"cor{a}{b}"))
                     log_bf = evidence.log_ml - ev.log_ml
                 rows.append(_bf_row("random_correlation", comps[a], comps[b], log_bf))
+    if "population_correlation" in tests:
+        # Two components: z10 is their correlation, so no reordering is needed.
+        log_bf = -log_ml_ratio("popcor", FixedCorr(full, "z10"))
+        rows.append(_bf_row("population_correlation", comps[0], comps[1], log_bf))
     return rows
 
 

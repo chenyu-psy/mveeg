@@ -202,10 +202,11 @@ class EncodingPipeline(ModelPipeline):
         Prior classes are ``"population"``, ``"random"``, ``"condition"``
         (``lognormal``), ``"random_correlation"`` (``lkj``) and
         ``"population_correlation"`` (``lkj``, or ``constant(0)`` for independent
-        population patterns). ``bf_tests``
-        chooses from ``"population"``, ``"random"``, ``"individual"`` and
-        ``"random_correlation"``; ``bf_method`` is ``"draws"`` (from the full
-        model's posterior) or ``"bridge"`` (fit each reduced model).
+        population patterns). ``bf_tests`` chooses from ``"population"``,
+        ``"random"``, ``"individual"``, ``"random_correlation"`` and
+        ``"population_correlation"`` (two components only); ``bf_method`` is
+        ``"draws"`` (from the full model's posterior) or ``"bridge"`` (fit each
+        reduced model).
 
         The fit is one unit written in one transaction. ``recompute="changed"``
         reuses an existing result with the same settings and data and refits
@@ -229,9 +230,19 @@ class EncodingPipeline(ModelPipeline):
         priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
         tests = _validate_bf_tests(
             bf_tests,
-            {"population", "random", "individual", "random_correlation"},
+            {"population", "random", "individual", "random_correlation", "population_correlation"},
             "estimate_hierarchical_slopes",
         )
+        if "population_correlation" in tests:
+            if isinstance(priors.get("population_correlation", Constant(0.0)), Constant):
+                raise ValueError(
+                    "bf_tests 'population_correlation' needs two or more components and an "
+                    "lkj() population_correlation prior."
+                )
+            if len(parsed.components) > 2:
+                raise ValueError(
+                    "bf_tests 'population_correlation' supports two components in this version."
+                )
         if {"random", "individual"} & set(tests) and not parsed.random:
             raise ValueError(
                 "bf_tests 'random' and 'individual' need subject deviations; add a "

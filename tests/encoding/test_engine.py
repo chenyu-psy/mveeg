@@ -367,6 +367,17 @@ def test_within_person_similarity_covers_truth_with_strong_signal():
     assert wlo < truth < whi
 
 
+def test_population_correlation_bayes_factor_draws_match_bridge():
+    st = _two_codes(2, S=5, d=0.8, c=-0.8, rho=0.0)  # log BF about 8
+    spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=True)
+    full = Model(st, spec)
+    reduced = FixedCorr(full, "z10")
+    ev = integrate_bridge(full, seed=1)
+    bridge = ev.log_ml - integrate_bridge(reduced, seed=2).log_ml
+    draws = -nested_log_bf(full, ev.draws[:: max(1, len(ev.draws) // 8000)], reduced)
+    assert draws == pytest.approx(bridge, abs=0.3)
+
+
 def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
     codes = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2, 1.0]])
     basis = residual_basis(codes)

@@ -545,7 +545,13 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
     pipeline.estimate_hierarchical_slopes(
         formula="a + b + (a + b | subject) + (1 | condition)",
         prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
-        bf_tests=["population", "random", "individual", "random_correlation"],
+        bf_tests=[
+            "population",
+            "random",
+            "individual",
+            "random_correlation",
+            "population_correlation",
+        ],
         file=file,
         seed=5,
         progress=False,
@@ -577,6 +583,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
             ("individual", "b", None),
             ("population", "a", None),
             ("population", "b", None),
+            ("population_correlation", "a", "b"),
             ("random", "a", None),
             ("random", "b", None),
             ("random_correlation", "a", "b"),
@@ -662,6 +669,15 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"bf_tests": ["component"]}, "no bf_tests"),
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
+        ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
+        (
+            {
+                "bf_tests": ["population_correlation"],
+                "prior": {"population_correlation": constant(0)},
+            },
+            "lkj",
+        ),
+        ({"formula": "a + b + c", "bf_tests": ["population_correlation"]}, "two components"),
     ]
     for arguments, message in cases:
         with pytest.raises(ValueError, match=message):
