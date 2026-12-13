@@ -230,8 +230,8 @@ matrices; larger `eta` favors correlations near 0.
 
 `population_correlation` (hierarchical, two or more components) lets the
 population patterns of different components share electrodes a priori.
-Without it, the prior treats them as unrelated, which with a few subjects
-pulls their similarity toward 0.
+`constant(0)` instead fixes them as independent, which with a few subjects
+pulls `population` similarity toward 0.
 
 Pass only the classes you change; omitted classes keep their defaults:
 
@@ -246,8 +246,9 @@ pipeline.estimate_hierarchical_slopes(
 
 Classes the formula does not contain are rejected (for example `random`
 without a subject term). `estimate_subject_slopes()` has the classes
-`component` (slope patterns) and `condition`. Only `lognormal()` for sizes and
-`lkj()` for correlations are available. Arguments of `lognormal()` are
+`component` (slope patterns) and `condition`. Only `lognormal()` for sizes,
+`lkj()` for correlations and `constant(0)` for `population_correlation` are
+available. Arguments of `lognormal()` are
 keyword-only, because brms's positional arguments mean the log-scale mean and
 SD.
 

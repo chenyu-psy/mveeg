@@ -32,7 +32,7 @@ from ._engine import (
 )
 from ._engine import consistency as consistency_draws
 from ._engine import within_similarity as within_draws
-from ._priors import LKJ, LogNormal
+from ._priors import LKJ, Constant, LogNormal
 
 # Posterior draws used for BFs from draws, and for pattern summaries.
 _BF_DRAWS = 8000
@@ -50,7 +50,7 @@ class FitSettings:
     random: tuple[str, ...]
     correlated: bool
     condition: str | None
-    priors: dict[str, LogNormal | LKJ]
+    priors: dict[str, LogNormal | LKJ | Constant]
     bf_tests: tuple[str, ...]
     bf_method: str
 
@@ -210,7 +210,7 @@ def _full_spec(settings: FitSettings, noise: float) -> ModelSpec:
         kwargs.update(r_random=random.median / noise, sd_random=float(np.log(random.factor)))
         if settings.correlated and len(settings.random) > 1:
             kwargs.update(corr_sub=True, lkj_eta=priors["random_correlation"].eta)
-    if "population_correlation" in priors:
+    if isinstance(priors.get("population_correlation"), LKJ):
         kwargs.update(corr_pop=True, lkj_eta_pop=priors["population_correlation"].eta)
     if has_condition:
         condition = priors["condition"]

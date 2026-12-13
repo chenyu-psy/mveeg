@@ -35,7 +35,7 @@ from ._prepare import (
     validate_expression_only,
     validate_segments,
 )
-from ._priors import LKJ, LogNormal, resolve_priors
+from ._priors import LKJ, Constant, LogNormal, resolve_priors
 from ._slopes import (
     _BF_DRAWS,
     _SUMMARY_DRAWS,
@@ -200,8 +200,9 @@ class EncodingPipeline(ModelPipeline):
         ones, and no subject term fits population patterns only.
         ``(1 | column)`` adds condition patterns orthogonal to the theory.
         Prior classes are ``"population"``, ``"random"``, ``"condition"``
-        (``lognormal``), ``"random_correlation"`` and ``"population_correlation"``
-        (``lkj``). ``bf_tests``
+        (``lognormal``), ``"random_correlation"`` (``lkj``) and
+        ``"population_correlation"`` (``lkj``, or ``constant(0)`` for independent
+        population patterns). ``bf_tests``
         chooses from ``"population"``, ``"random"``, ``"individual"`` and
         ``"random_correlation"``; ``bf_method`` is ``"draws"`` (from the full
         model's posterior) or ``"bridge"`` (fit each reduced model).
@@ -224,7 +225,7 @@ class EncodingPipeline(ModelPipeline):
         if correlated:
             classes["random_correlation"] = LKJ
         if len(parsed.components) > 1:
-            classes["population_correlation"] = LKJ
+            classes["population_correlation"] = (LKJ, Constant)
         priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
         tests = _validate_bf_tests(
             bf_tests,

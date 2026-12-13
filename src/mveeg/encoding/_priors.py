@@ -41,6 +41,20 @@ class LKJ:
         return {"eta": self.eta}
 
 
+@dataclass(frozen=True)
+class Constant:
+    """A parameter fixed at ``value`` (brms's ``constant()``)."""
+
+    value: float
+
+    @property
+    def distribution(self) -> str:
+        return "constant"
+
+    def settings(self) -> dict[str, float]:
+        return {"value": self.value}
+
+
 def lognormal(*, median: float = 0.5, factor: float = 10.0) -> LogNormal:
     """Log-normal prior on a pattern size.
 
@@ -69,6 +83,19 @@ def lkj(eta: float = 1.0) -> LKJ:
     return LKJ(eta=_positive("eta", eta))
 
 
+def constant(value: float) -> Constant:
+    """Fix a prior class at ``value``, as brms's ``constant()``.
+
+    Available for ``"population_correlation"`` with value 0 only:
+    ``constant(0)`` makes the population patterns of different components
+    independent a priori.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+        raise TypeError("constant value must be a finite number.")
+    return Constant(value=float(value))
+
+
 def _positive(name: str, value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
         raise TypeError(f"{name} must be a positive number.")
@@ -81,14 +108,15 @@ def _positive(name: str, value: object) -> float:
 def resolve_priors(
     prior: Mapping[str, object] | None,
     *,
-    classes: dict[str, type],
+    classes: dict[str, type | tuple[type, ...]],
     function: str,
-) -> dict[str, LogNormal | LKJ]:
+) -> dict[str, LogNormal | LKJ | Constant]:
     """Merge user priors with the defaults for the classes present in the model.
 
-    ``classes`` maps each prior class of the model to its required family.
-    Omitted classes keep the defaults; unknown classes, classes the formula
-    does not contain, and other families raise errors.
+    ``classes`` maps each prior class of the model to its allowed family, or a
+    tuple of families whose first is the default. Omitted classes keep the
+    defaults; unknown classes, classes the formula does not contain, and other
+    families raise errors.
     """
 
     defaults = {LogNormal: lognormal(), LKJ: lkj()}
@@ -96,19 +124,37 @@ def resolve_priors(
         prior = {}
     if not isinstance(prior, Mapping):
         raise TypeError("prior must be a dict from prior class to lognormal(...) or lkj(...).")
-    out = {name: defaults[family] for name, family in classes.items()}
+    families = {name: f if isinstance(f, tuple) else (f,) for name, f in classes.items()}
+    out = {name: defaults[f[0]] for name, f in families.items()}
     for name, value in prior.items():
         if name not in classes:
             raise ValueError(
                 f"{function}() has no prior class {name!r} for this formula; "
                 f"its classes are {sorted(classes)}."
             )
-        family = classes[name]
-        if not isinstance(value, family):
-            maker = "lognormal(median=..., factor=...)" if family is LogNormal else "lkj(eta)"
+        allowed = families[name]
+        if isinstance(value, Constant) and Constant not in allowed:
+            hint = (
+                " For independent subject deviations, write the subject term with '||'."
+                if name == "random_correlation"
+                else ""
+            )
+            raise TypeError(
+                f"prior[{name!r}] cannot be constant(); only 'population_correlation' "
+                f"can be fixed.{hint}"
+            )
+        if not isinstance(value, allowed):
+            maker = "lognormal(median=..., factor=...)" if allowed[0] is LogNormal else "lkj(eta)"
+            if Constant in allowed:
+                maker += " or encoding.constant(0)"
             raise TypeError(
                 f"prior[{name!r}] must be encoding.{maker}; got {value!r}. "
                 "Other distributions are not supported in this version."
+            )
+        if isinstance(value, Constant) and value.value != 0:
+            raise ValueError(
+                f"prior[{name!r}] supports only constant(0) (independent patterns); "
+                f"got constant({value.value:g})."
             )
         out[name] = value
     return out

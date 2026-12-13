@@ -13,14 +13,21 @@ import pytest
 import mveeg.encoding._pipeline as encoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
-from mveeg.encoding import EncodingPipeline, init_pipeline, lkj, lognormal
+from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, lognormal
 from mveeg.encoding._engine import residual_basis
 from mveeg.encoding._expression import assign_folds, expression_filters
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
+from mveeg.encoding._pipeline import _prior_config
 from mveeg.encoding._prepare import build_design, parse_formula
-from mveeg.encoding._priors import LKJ, LogNormal, resolve_priors
-from mveeg.encoding._slopes import FitSettings, design_transform, fit_bin, subject_statistics
-from mveeg.encoding._storage import RESULT_COLUMNS, SUBJECT_TABLES
+from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
+from mveeg.encoding._slopes import (
+    FitSettings,
+    _full_spec,
+    design_transform,
+    fit_bin,
+    subject_statistics,
+)
+from mveeg.encoding._storage import RESULT_COLUMNS, SUBJECT_TABLES, priors_table
 from mveeg.prep import open_pipeline
 
 # ---------------------------------------------------------------------------
@@ -107,6 +114,71 @@ def test_prior_objects_validate_and_merge_with_defaults():
         resolve_priors({"random_correlation": lognormal()}, classes=classes, function="f")
     with pytest.raises(TypeError, match="lognormal"):
         resolve_priors({"population": "lognormal(0.5, 10)"}, classes=classes, function="f")
+
+
+def test_constant_prior_fixes_population_correlation_only_at_zero():
+    assert constant(0) == Constant(value=0.0)
+    with pytest.raises(TypeError):
+        constant("0")
+    classes = {
+        "population": LogNormal,
+        "random_correlation": LKJ,
+        "population_correlation": (LKJ, Constant),
+    }
+    priors = resolve_priors(None, classes=classes, function="f")
+    assert priors["population_correlation"] == lkj(1)
+    priors = resolve_priors({"population_correlation": constant(0)}, classes=classes, function="f")
+    assert priors["population_correlation"] == constant(0)
+    with pytest.raises(ValueError, match="only constant\\(0\\)"):
+        resolve_priors({"population_correlation": constant(0.5)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="'\\|\\|'"):
+        resolve_priors({"random_correlation": constant(0)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="cannot be constant"):
+        resolve_priors({"population": constant(0)}, classes=classes, function="f")
+    with pytest.raises(TypeError, match="constant\\(0\\)"):
+        resolve_priors({"population_correlation": lognormal()}, classes=classes, function="f")
+    # Saved settings tell constant(0) from lkj, so a changed choice refits.
+    assert _prior_config(priors)["population_correlation"] == {
+        "distribution": "constant",
+        "value": 0.0,
+    }
+    table = priors_table(priors).set_index("class")
+    assert table.loc["population_correlation", "distribution"] == "constant"
+
+
+def test_constant_population_correlation_is_the_independent_model():
+    rng = np.random.default_rng(3)
+    S, n, p = 3, 120, 4
+    beta = rng.normal(size=(2, p))
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 2))
+        x = (x - x.mean(0)) / x.std(0)
+        y = x @ (beta + 0.3 * rng.normal(size=(2, p))) + rng.normal(size=(n, p))
+        y = y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    base = dict(
+        level="hierarchical",
+        components=("a", "b"),
+        random=("a", "b"),
+        correlated=True,
+        condition=None,
+        bf_tests=("population", "random", "individual", "random_correlation"),
+        bf_method="draws",
+    )
+    sizes = {"population": lognormal(), "random": lognormal(), "random_correlation": lkj()}
+    fixed = FitSettings(**base, priors={**sizes, "population_correlation": constant(0)})
+    independent = FitSettings(**base, priors=sizes)  # no population correlation at all
+    free = FitSettings(**base, priors={**sizes, "population_correlation": lkj()})
+    assert _full_spec(fixed, 1.0) == _full_spec(independent, 1.0)
+    assert _full_spec(free, 1.0).corr_pop and not _full_spec(fixed, 1.0).corr_pop
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    kwargs = dict(scale=np.ones(2), seed=4)
+    assert fit_bin(*data, settings=fixed, **kwargs) == fit_bin(
+        *data, settings=independent, **kwargs
+    )
 
 
 # ---------------------------------------------------------------------------
