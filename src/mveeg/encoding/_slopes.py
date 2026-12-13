@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from ._engine import (
+    SAMPLER,
     BinStats,
     FixedCorr,
     Model,
@@ -32,7 +33,7 @@ from ._engine import (
 )
 from ._engine import consistency as consistency_draws
 from ._engine import within_similarity as within_draws
-from ._priors import LKJ, LogNormal
+from ._priors import LKJ, Constant, LogNormal
 
 # Posterior draws used for BFs from draws, and for pattern summaries.
 _BF_DRAWS = 8000
@@ -50,9 +51,10 @@ class FitSettings:
     random: tuple[str, ...]
     correlated: bool
     condition: str | None
-    priors: dict[str, LogNormal | LKJ]
+    priors: dict[str, LogNormal | LKJ | Constant]
     bf_tests: tuple[str, ...]
     bf_method: str
+    n_steps: int = SAMPLER["n_steps"]
 
     @property
     def size_classes(self) -> dict[str, str]:
@@ -147,7 +149,7 @@ def fit_bin(
     stats = BinStats(A, Bn, Cn.sum(0), int((np.asarray(n) - 1).sum()), K)
     spec = _full_spec(settings, noise)
     full = Model(stats, spec)
-    evidence = integrate_bridge(full, seed=seed)
+    evidence = integrate_bridge(full, n_steps=settings.n_steps, seed=seed)
     draws = evidence.draws
     bf_draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
     summary_draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
@@ -210,6 +212,8 @@ def _full_spec(settings: FitSettings, noise: float) -> ModelSpec:
         kwargs.update(r_random=random.median / noise, sd_random=float(np.log(random.factor)))
         if settings.correlated and len(settings.random) > 1:
             kwargs.update(corr_sub=True, lkj_eta=priors["random_correlation"].eta)
+    if isinstance(priors.get("population_correlation"), LKJ):
+        kwargs.update(corr_pop=True, lkj_eta_pop=priors["population_correlation"].eta)
     if has_condition:
         condition = priors["condition"]
         kwargs.update(
@@ -245,7 +249,7 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             if settings.bf_method == "draws":
                 cache[key] = nested_log_bf(full, draws, model, lq1)
             else:
-                ev = integrate_bridge(model, seed=bin_seed(seed, key))
+                ev = integrate_bridge(model, n_steps=settings.n_steps, seed=bin_seed(seed, key))
                 cache[key] = ev.log_ml - evidence.log_ml
         return cache[key]
 
@@ -263,22 +267,37 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             r01 = log_ml_ratio(f"pop{k}", Model(stats, _without(spec, k, pop=True)))
             r00 = log_ml_ratio(f"both{k}", Model(stats, _without(spec, k, pop=True, sub=True)))
             rows.append(_bf_row("individual", comp, None, r01 - r00))
-    if "random_correlation" in tests:
-        ids = [k for k, c in enumerate(comps) if c in settings.random]
+
+    def correlation_log_bf(prefix: str, a: int, b: int) -> float:
+        """log BF of a correlation of slopes a and b against 0.
+
+        The slopes are reordered so the pair comes first in the C-vine, where
+        partial correlation ``{prefix}10`` is their plain correlation.
+        """
+        order = permuted_order(K, a, b)
+        perm = Model(permuted_stats(stats, order), permuted_spec(spec, order))
+        reduced = FixedCorr(perm, f"{prefix}10")
+        key = {"y": "cor", "z": "popcor"}
+        if settings.bf_method == "draws":
+            dp = permute_draws(full, perm, draws, order)
+            lq = perm.log_post(dp)
+            ok = np.isfinite(lq)  # draws outside the reordered truncation box
+            return -nested_log_bf(perm, dp[ok], reduced, lq[ok])
+        ev = integrate_bridge(
+            reduced, n_steps=settings.n_steps, seed=bin_seed(seed, f"{key[prefix]}{a}{b}")
+        )
+        return evidence.log_ml - ev.log_ml
+
+    pairs = {
+        "random_correlation": ("y", [k for k, c in enumerate(comps) if c in settings.random]),
+        "population_correlation": ("z", list(range(K))),
+    }
+    for test, (prefix, ids) in pairs.items():
+        if test not in tests:
+            continue
         for i, a in enumerate(ids):
             for b in ids[i + 1 :]:
-                order = permuted_order(K, a, b)
-                perm = Model(permuted_stats(stats, order), permuted_spec(spec, order))
-                reduced = FixedCorr(perm, "y10")
-                if settings.bf_method == "draws":
-                    dp = permute_draws(full, perm, draws, order)
-                    lq = perm.log_post(dp)
-                    ok = np.isfinite(lq)  # draws outside the reordered truncation box
-                    log_bf = -nested_log_bf(perm, dp[ok], reduced, lq[ok])
-                else:
-                    ev = integrate_bridge(reduced, seed=bin_seed(seed, f"cor{a}{b}"))
-                    log_bf = evidence.log_ml - ev.log_ml
-                rows.append(_bf_row("random_correlation", comps[a], comps[b], log_bf))
+                rows.append(_bf_row(test, comps[a], comps[b], correlation_log_bf(prefix, a, b)))
     return rows
 
 
@@ -354,16 +373,21 @@ def _diagnostics(full: Model, evidence, settings: FitSettings) -> list[dict]:
                 "half_split": float(evidence.half_split),
             }
         )
-    if len(full.cs_idx):
-        steps, walkers, dim = chain.shape
-        w = full.corr_chol(chain.reshape(-1, dim))
+    steps, walkers, dim = chain.shape
+    for cls, idx, chol, ids in (
+        ("random_correlation", full.cs_idx, full.corr_chol, settings.random),
+        ("population_correlation", full.ps_idx, full.pop_corr_chol, settings.components),
+    ):
+        if not len(idx):
+            continue
+        w = chol(chain.reshape(-1, dim))
         R = (w @ w.transpose(0, 2, 1)).reshape(steps, walkers, *w.shape[1:])
-        ids = [c for c in settings.components if c in settings.random]
+        ids = [c for c in settings.components if c in ids]
         for i in range(len(ids)):
             for j in range(i + 1, len(ids)):
                 rows.append(
                     {
-                        "parameter": f"random_correlation[{ids[i]},{ids[j]}]",
+                        "parameter": f"{cls}[{ids[i]},{ids[j]}]",
                         "effective_draws": ess_1d(R[:, :, i, j]),
                         "half_split": float(evidence.half_split),
                     }
@@ -519,7 +543,7 @@ def _similarity(full: Model, draws, settings: FitSettings, seed: int) -> list[di
         ids = [k for k, c in enumerate(comps) if c in settings.random]
         for i, a in enumerate(ids):
             for b in ids[i + 1 :]:
-                sim, corr = within_draws(full, draws, (a, b))
+                sim, corr = within_draws(full, draws, (a, b), seed=bin_seed(seed, f"within{a}{b}"))
                 pair = {"component_a": comps[a], "component_b": comps[b]}
                 rows.append({**pair, "measure": "within_person", **_interval_row(sim)})
                 rows.append({**pair, "measure": "random_correlation", **_interval_row(corr)})
