@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pandas as pd
 
 from .._dataset.metadata import IDENTITY_COLUMNS
 from .._dataset.trials import logical_type, validate_trial_names
+from .._provenance import jsonable, settings_fingerprint
 
 
 def normalize_result_path(file: str | Path, *, analysis: str) -> Path:
@@ -45,19 +48,219 @@ def table_names(connection: duckdb.DuckDBPyConnection) -> list[str]:
     ]
 
 
-def read_analysis_row(path: Path, *, analysis: str) -> dict[str, object] | None:
-    """Read the single analysis row from an existing model store."""
+def read_analysis_row(
+    path: Path,
+    *,
+    analysis: str,
+    columns: tuple[str, ...],
+    schema_version: int,
+    recompute: str,
+) -> dict[str, object] | None:
+    """Read the single analysis row of an existing result file.
+
+    A file of another schema is an error unless ``recompute='all'``, which
+    returns a placeholder row so the file is replaced.
+    """
 
     if not path.exists():
         return None
     with duckdb.connect(str(path), read_only=True) as connection:
         if not table_exists(connection, "analysis"):
             raise ValueError(f"Existing DuckDB file is not an mveeg {analysis} result.")
-        columns = [row[1] for row in connection.execute("PRAGMA table_info('analysis')").fetchall()]
+        names = [row[1] for row in connection.execute("PRAGMA table_info('analysis')").fetchall()]
         values = connection.execute("SELECT * FROM analysis").fetchall()
         if len(values) != 1:
             raise ValueError(f"The {analysis} analysis table must contain exactly one row.")
-    return dict(zip(columns, values[0], strict=True))
+    row = dict(zip(names, values[0], strict=True))
+    if tuple(row) == columns and row.get("schema_version") == schema_version:
+        return row
+    if recompute == "all":
+        return {"fingerprint": None, "seed": None, "config": None}
+    raise ValueError(
+        f"The result file has {analysis} result schema {row.get('schema_version')}; this "
+        f"mveeg release writes schema {schema_version}. Use another file or recompute='all'."
+    )
+
+
+def check_analysis_settings(
+    path: Path,
+    existing: dict[str, object] | None,
+    config: dict[str, object],
+    recompute: str,
+) -> tuple[str, bool]:
+    """Settings fingerprint of ``config`` and whether the existing file must be replaced.
+
+    Settings that differ only in mveeg version or dataset location keep the
+    file and update its stored fingerprint; other differences need
+    ``recompute='all'``.
+    """
+
+    analysis_fingerprint = settings_fingerprint(config)
+    if (
+        existing is not None
+        and existing["fingerprint"] is not None
+        and existing["fingerprint"] != analysis_fingerprint
+        and settings_fingerprint(existing["config"]) == analysis_fingerprint
+    ):
+        update_analysis_fingerprint(path, analysis_fingerprint)
+        existing["fingerprint"] = analysis_fingerprint
+    reset = existing is not None and existing["fingerprint"] != analysis_fingerprint
+    if reset and recompute != "all":
+        raise ValueError(
+            "Existing result file uses incompatible analysis settings; "
+            "use another file or recompute='all'."
+        )
+    return analysis_fingerprint, reset
+
+
+def create_analysis(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    columns: tuple[str, ...],
+    schema_version: int,
+    mveeg_version: str,
+    seed: int,
+    config: dict[str, object],
+    fingerprint: str,
+    model_columns: Mapping[str, tuple[str, object]] | None = None,
+    created: str | None = None,
+) -> None:
+    """Create the analysis table and its single row if the file has none.
+
+    ``model_columns`` maps a model's own analysis columns, placed after
+    ``mveeg_version``, to their DuckDB type and value; JSON values are
+    serialized here. The resulting column names must equal ``columns``, the
+    model's documented analysis columns.
+    """
+
+    model_columns = dict(model_columns or {})
+    definitions = [
+        ("schema_version", "INTEGER"),
+        ("mveeg_version", "VARCHAR"),
+        *[(name, kind) for name, (kind, _value) in model_columns.items()],
+        ("seed", "BIGINT"),
+        ("config", "JSON"),
+        ("fingerprint", "VARCHAR"),
+        ("created", "VARCHAR"),
+        ("updated", "VARCHAR"),
+    ]
+    if tuple(name for name, _kind in definitions) != columns:
+        raise ValueError(
+            f"Analysis columns {[name for name, _kind in definitions]} differ from the "
+            f"model's analysis columns {list(columns)}."
+        )
+    definition = ", ".join(f"{name} {kind}" for name, kind in definitions)
+    connection.execute(f"CREATE TABLE IF NOT EXISTS analysis ({definition})")
+    if connection.execute("SELECT COUNT(*) FROM analysis").fetchone()[0] > 0:
+        return
+    model_values = [
+        json.dumps(jsonable(value)) if kind == "JSON" and value is not None else value
+        for kind, value in model_columns.values()
+    ]
+    timestamp = now()
+    values = [
+        schema_version,
+        mveeg_version,
+        *model_values,
+        seed,
+        json.dumps(jsonable(config), sort_keys=True),
+        fingerprint,
+        created or timestamp,
+        timestamp,
+    ]
+    placeholders = ", ".join("?::JSON" if kind == "JSON" else "?" for _name, kind in definitions)
+    connection.execute(f"INSERT INTO analysis VALUES ({placeholders})", values)
+
+
+def drop_all(connection: duckdb.DuckDBPyConnection) -> None:
+    """Drop every view and table of the main schema."""
+
+    for (view,) in connection.execute(
+        "SELECT view_name FROM duckdb_views() WHERE NOT internal AND schema_name = 'main'"
+    ).fetchall():
+        connection.execute(f'DROP VIEW "{view}"')
+    for table in table_names(connection):
+        connection.execute(f'DROP TABLE "{table}"')
+
+
+def initialize_result_file(
+    path: Path,
+    *,
+    columns: tuple[str, ...],
+    schema_version: int,
+    mveeg_version: str,
+    seed: int,
+    config: dict[str, object],
+    fingerprint: str,
+    reset: bool,
+    model_columns: Mapping[str, tuple[str, object]] | None = None,
+    support: Mapping[str, pd.DataFrame] | None = None,
+) -> None:
+    """Create, or with ``reset`` replace, a file saved one subject at a time.
+
+    Creates the analysis and subjects tables and any ``support`` table the
+    file does not have yet.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            if reset:
+                drop_all(connection)
+            create_analysis(
+                connection,
+                columns=columns,
+                schema_version=schema_version,
+                mveeg_version=mveeg_version,
+                seed=seed,
+                config=config,
+                fingerprint=fingerprint,
+                model_columns=model_columns,
+            )
+            create_subjects_table(connection)
+            for name, frame in (support or {}).items():
+                if not table_exists(connection, name):
+                    insert_frame(connection, name, frame)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+
+def write_subject_transaction(
+    path: Path,
+    *,
+    subject: str,
+    fingerprint: str,
+    trials: pd.DataFrame,
+    trial_prefix: tuple[str, ...],
+    tables: Mapping[str, pd.DataFrame],
+    columns: Mapping[str, tuple[str, ...]],
+    write_support: Callable[[duckdb.DuckDBPyConnection], None],
+) -> None:
+    """Write one complete subject and mark it complete in one transaction.
+
+    ``columns`` gives each result table's fixed columns; ``write_support``
+    creates the model's shared support tables on the first subject and checks
+    them on later ones.
+    """
+
+    require_trial_prefix(trials, trial_prefix)
+    for name, table in tables.items():
+        require_columns(table, columns[name], table_name=name)
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            write_support(connection)
+            insert_frame(connection, "trials", trials)
+            for name, table in tables.items():
+                insert_frame(connection, name, table)
+            mark_complete(connection, subject, fingerprint)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
 
 
 def update_analysis_fingerprint(path: Path, fingerprint: str) -> None:
@@ -145,13 +348,20 @@ def _delete_subject_rows(
     connection.execute("DELETE FROM subjects WHERE subject_index = ?", [subject_index])
 
 
-def mark_failed(path: Path, subject_index: str, fingerprint: str, reason: str) -> None:
-    """Record a subject failure atomically."""
+def mark_failed(
+    path: Path,
+    subject_index: str,
+    fingerprint: str,
+    reason: str,
+    *,
+    subject_tables: tuple[str, ...],
+) -> None:
+    """Delete a subject's result rows and record its failure atomically."""
 
     with duckdb.connect(str(path)) as connection:
         connection.execute("BEGIN TRANSACTION")
         try:
-            connection.execute("DELETE FROM subjects WHERE subject_index = ?", [subject_index])
+            _delete_subject_rows(connection, subject_index, subject_tables)
             connection.execute(
                 "INSERT INTO subjects VALUES (?, 'failed', ?, ?, ?)",
                 [subject_index, fingerprint, reason, now()],

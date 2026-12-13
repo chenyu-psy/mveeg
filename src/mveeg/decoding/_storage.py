@@ -10,23 +10,13 @@ import pandas as pd
 
 from .._provenance import jsonable
 from .._results.store import (
-    completed_subjects,
-    create_subjects_table,
+    initialize_result_file,
     insert_frame,
-    mark_complete,
-    mark_failed,
     normalize_result_path,
-    now,
     read_analysis_row,
-    require_columns,
     require_equal_frame,
-    require_trial_prefix,
-    subject_state,
     table_exists,
-    table_names,
-)
-from .._results.store import (
-    mark_pending as _mark_pending,
+    write_subject_transaction,
 )
 
 RESULT_SCHEMA_VERSION = 2
@@ -96,30 +86,20 @@ ALL_COLUMNS = {
 }
 
 
-class _LegacyDecodingSchema(ValueError):
-    """Known decoding schema that may be replaced by a full recomputation."""
-
-
 def result_path(file: str | Path) -> Path:
     return normalize_result_path(file, analysis="decoding")
 
 
-def read_analysis(path: Path) -> dict[str, object] | None:
-    """Read and validate the current decoding analysis schema."""
+def read_analysis(path: Path, *, recompute: str) -> dict[str, object] | None:
+    """Read the analysis row; files of another schema need ``recompute='all'``."""
 
-    row = read_analysis_row(path, analysis="decoding")
-    if row is None:
-        return None
-    if tuple(row) != ANALYSIS_COLUMNS:
-        raise ValueError("Unsupported decoding result schema; regenerate the result file.")
-    if row.get("schema_version") == 1:
-        raise _LegacyDecodingSchema(
-            "Decoding result schema 1 is incompatible with schema 2; "
-            "use another file or recompute='all' to regenerate it."
-        )
-    if row.get("schema_version") != RESULT_SCHEMA_VERSION:
-        raise ValueError("Unsupported decoding result schema; regenerate the result file.")
-    return row
+    return read_analysis_row(
+        path,
+        analysis="decoding",
+        columns=ANALYSIS_COLUMNS,
+        schema_version=RESULT_SCHEMA_VERSION,
+        recompute=recompute,
+    )
 
 
 def initialize_store(
@@ -135,53 +115,17 @@ def initialize_store(
 ) -> None:
     """Create or reset decoding analysis and subject-state tables."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    timestamp = now()
-    with duckdb.connect(str(path)) as connection:
-        connection.execute("BEGIN TRANSACTION")
-        try:
-            if reset:
-                for table in table_names(connection):
-                    connection.execute(f'DROP TABLE "{table}"')
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS analysis (
-                    schema_version INTEGER,
-                    mveeg_version VARCHAR,
-                    output VARCHAR,
-                    generalization JSON,
-                    seed BIGINT,
-                    config JSON,
-                    fingerprint VARCHAR,
-                    created VARCHAR,
-                    updated VARCHAR
-                )
-                """
-            )
-            create_subjects_table(connection)
-            if connection.execute("SELECT COUNT(*) FROM analysis").fetchone()[0] == 0:
-                connection.execute(
-                    "INSERT INTO analysis VALUES (?, ?, ?, ?::JSON, ?, ?::JSON, ?, ?, ?)",
-                    [
-                        RESULT_SCHEMA_VERSION,
-                        mveeg_version,
-                        output,
-                        None if generalization is None else json.dumps(jsonable(generalization)),
-                        seed,
-                        json.dumps(jsonable(config), sort_keys=True),
-                        fingerprint,
-                        timestamp,
-                        timestamp,
-                    ],
-                )
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
-
-
-def mark_pending(path: Path, subject: str, fingerprint: str) -> None:
-    _mark_pending(path, subject, fingerprint, subject_tables=SUBJECT_TABLES)
+    initialize_result_file(
+        path,
+        columns=ANALYSIS_COLUMNS,
+        schema_version=RESULT_SCHEMA_VERSION,
+        mveeg_version=mveeg_version,
+        seed=seed,
+        config=config,
+        fingerprint=fingerprint,
+        reset=reset,
+        model_columns={"output": ("VARCHAR", output), "generalization": ("JSON", generalization)},
+    )
 
 
 def write_subject(
@@ -198,22 +142,18 @@ def write_subject(
 ) -> None:
     """Write one complete decoding subject in a transaction."""
 
-    require_trial_prefix(trials, ("subject_index", "epoch_index", "class", "evidence_group"))
-    schemas = ALL_COLUMNS if "repeat" in tables["accuracy"].columns else MEAN_COLUMNS
-    for name, table in tables.items():
-        require_columns(table, schemas[name], table_name=name)
-    with duckdb.connect(str(path)) as connection:
-        connection.execute("BEGIN TRANSACTION")
-        try:
-            _write_support(connection, classifier, components, channels, time_bins)
-            insert_frame(connection, "trials", trials)
-            for name, table in tables.items():
-                insert_frame(connection, name, table)
-            mark_complete(connection, subject, fingerprint)
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
+    write_subject_transaction(
+        path,
+        subject=subject,
+        fingerprint=fingerprint,
+        trials=trials,
+        trial_prefix=("subject_index", "epoch_index", "class", "evidence_group"),
+        tables=tables,
+        columns=ALL_COLUMNS if "repeat" in tables["accuracy"].columns else MEAN_COLUMNS,
+        write_support=lambda connection: _write_support(
+            connection, classifier, components, channels, time_bins
+        ),
+    )
 
 
 def _write_support(
@@ -292,15 +232,3 @@ def _write_support(
         raise RuntimeError("Pattern components differ between subjects.")
     require_equal_frame(connection, "channels", channels, key="channel")
     require_equal_frame(connection, "time_bins", time_bins)
-
-
-__all__ = [
-    "completed_subjects",
-    "initialize_store",
-    "mark_failed",
-    "mark_pending",
-    "read_analysis",
-    "result_path",
-    "subject_state",
-    "write_subject",
-]

@@ -10,7 +10,6 @@ import pandas as pd
 from .._analysis.trials import base_trial_mask, drop_redundant_subject_alias, map_values
 from .._values import is_value_list, value_list
 
-DEFAULT_DROP_TYPES = ("eog", "eyegaze", "pupil", "misc")
 RESERVED_TRIAL_COLUMNS = {"class", "evidence_group"}
 
 

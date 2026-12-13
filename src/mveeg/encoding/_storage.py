@@ -9,24 +9,21 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from .._provenance import jsonable
 from .._results.store import (
-    completed_subjects,
+    create_analysis,
     create_subjects_table,
+    drop_all,
+    initialize_result_file,
     insert_frame,
-    mark_complete,
-    mark_failed,
     normalize_result_path,
     now,
     read_analysis_row,
     require_columns,
     require_equal_frame,
     require_trial_prefix,
-    subject_state,
     table_exists,
-    table_names,
+    write_subject_transaction,
 )
-from .._results.store import mark_pending as _mark_pending
 
 RESULT_SCHEMA_VERSION = 2
 ANALYSIS_COLUMNS = (
@@ -102,17 +99,13 @@ def result_path(file: str | Path) -> Path:
 def read_analysis(path: Path, *, recompute: str) -> dict[str, object] | None:
     """Read the analysis row; files of another schema need ``recompute='all'``."""
 
-    row = read_analysis_row(path, analysis="encoding")
-    if row is None:
-        return None
-    if tuple(row) != ANALYSIS_COLUMNS or row.get("schema_version") != RESULT_SCHEMA_VERSION:
-        if recompute == "all":
-            return {"fingerprint": None, "seed": None, "config": None}
-        raise ValueError(
-            "The result file was written by an earlier encoding release with another "
-            "schema; use another file or recompute='all'."
-        )
-    return row
+    return read_analysis_row(
+        path,
+        analysis="encoding",
+        columns=ANALYSIS_COLUMNS,
+        schema_version=RESULT_SCHEMA_VERSION,
+        recompute=recompute,
+    )
 
 
 def priors_table(priors: dict) -> pd.DataFrame:
@@ -135,45 +128,6 @@ def priors_table(priors: dict) -> pd.DataFrame:
     )
 
 
-def _create_analysis(connection, *, mveeg_version, seed, config, fingerprint, created=None):
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS analysis (
-            schema_version INTEGER,
-            mveeg_version VARCHAR,
-            seed BIGINT,
-            config JSON,
-            fingerprint VARCHAR,
-            created VARCHAR,
-            updated VARCHAR
-        )
-        """
-    )
-    if connection.execute("SELECT COUNT(*) FROM analysis").fetchone()[0] == 0:
-        timestamp = now()
-        connection.execute(
-            "INSERT INTO analysis VALUES (?, ?, ?, ?::JSON, ?, ?, ?)",
-            [
-                RESULT_SCHEMA_VERSION,
-                mveeg_version,
-                seed,
-                json.dumps(jsonable(config), sort_keys=True),
-                fingerprint,
-                created or timestamp,
-                timestamp,
-            ],
-        )
-
-
-def _drop_all(connection) -> None:
-    for (view,) in connection.execute(
-        "SELECT view_name FROM duckdb_views() WHERE NOT internal AND schema_name = 'main'"
-    ).fetchall():
-        connection.execute(f'DROP VIEW "{view}"')
-    for table in table_names(connection):
-        connection.execute(f'DROP TABLE "{table}"')
-
-
 # ---------------------------------------------------------------------------
 # Files saved one subject at a time (subject slopes, expression)
 
@@ -190,32 +144,17 @@ def initialize_subject_store(
 ) -> None:
     """Create or reset the analysis, subjects and priors tables."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with duckdb.connect(str(path)) as connection:
-        connection.execute("BEGIN TRANSACTION")
-        try:
-            if reset:
-                _drop_all(connection)
-            _create_analysis(
-                connection,
-                mveeg_version=mveeg_version,
-                seed=seed,
-                config=config,
-                fingerprint=fingerprint,
-            )
-            create_subjects_table(connection)
-            if not table_exists(connection, "priors"):
-                insert_frame(connection, "priors", priors)
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
-
-
-def mark_pending(
-    path: Path, subject: str, fingerprint: str, *, subject_tables: tuple[str, ...]
-) -> None:
-    _mark_pending(path, subject, fingerprint, subject_tables=subject_tables)
+    initialize_result_file(
+        path,
+        columns=ANALYSIS_COLUMNS,
+        schema_version=RESULT_SCHEMA_VERSION,
+        mveeg_version=mveeg_version,
+        seed=seed,
+        config=config,
+        fingerprint=fingerprint,
+        reset=reset,
+        support={"priors": priors},
+    )
 
 
 def write_subject(
@@ -233,21 +172,16 @@ def write_subject(
     of the file must share.
     """
 
-    require_trial_prefix(trials, TRIAL_PREFIX)
-    for name, table in tables.items():
-        require_columns(table, RESULT_COLUMNS[name], table_name=name)
-    with duckdb.connect(str(path)) as connection:
-        connection.execute("BEGIN TRANSACTION")
-        try:
-            _write_support(connection, **support)
-            insert_frame(connection, "trials", trials)
-            for name, table in tables.items():
-                insert_frame(connection, name, table)
-            mark_complete(connection, subject, fingerprint)
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
+    write_subject_transaction(
+        path,
+        subject=subject,
+        fingerprint=fingerprint,
+        trials=trials,
+        trial_prefix=TRIAL_PREFIX,
+        tables=tables,
+        columns=RESULT_COLUMNS,
+        write_support=lambda connection: _write_support(connection, **support),
+    )
 
 
 def _write_support(connection, predictors, channels, time_bins) -> None:
@@ -293,9 +227,11 @@ def write_hierarchical(
             if table_exists(connection, "analysis"):
                 row = connection.execute("SELECT created FROM analysis").fetchone()
                 created = row[0] if row else None
-            _drop_all(connection)
-            _create_analysis(
+            drop_all(connection)
+            create_analysis(
                 connection,
+                columns=ANALYSIS_COLUMNS,
+                schema_version=RESULT_SCHEMA_VERSION,
                 mveeg_version=mveeg_version,
                 seed=seed,
                 config=config,
@@ -385,18 +321,3 @@ def read_expression_scores(
             f"component {component!r} is not a component of formula {config['formula']!r}."
         )
     return {"config": config, "trials": trials, "scores": frame, "noise": noise}
-
-
-__all__ = [
-    "completed_subjects",
-    "initialize_subject_store",
-    "mark_failed",
-    "mark_pending",
-    "priors_table",
-    "read_analysis",
-    "read_expression_scores",
-    "result_path",
-    "subject_state",
-    "write_hierarchical",
-    "write_subject",
-]
