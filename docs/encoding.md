@@ -46,6 +46,7 @@ pipeline.estimate_hierarchical_slopes(
     prior=None,
     bf_tests=["population", "random", "individual"],
     bf_method="draws",
+    n_steps=2000,
     file="results/slopes.duckdb",
     recompute="changed",
     seed=None,
@@ -99,9 +100,13 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
-sampled. The sampler is an ensemble MCMC followed by bridge sampling, the same
-for every fit. Its settings (1000 steps, 5000 bridge proposals, three
-optimizer starts) are internal and recorded in `analysis.config`.
+sampled. The sampler is an ensemble MCMC (differential-evolution moves)
+followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
+(default 2000, the first half warm-up) is the number of sampler steps of every
+fit in a bin, including the reduced models of `bf_method="bridge"`; it plays the
+role of `iter` in brms. Subject fits use 1000 steps. The other settings (5000
+bridge proposals, three optimizer starts) are internal, and all are recorded in
+`analysis.config`.
 
 ### Pooling
 
@@ -111,7 +116,7 @@ The two functions differ only in how subjects are combined:
 | --- | --- | --- |
 | Pooling | none: each subject alone | partial: subjects inform each other |
 | Population patterns | not estimated | estimated with uncertainty |
-| Population BFs | none | `population`, `random`, `individual`, `random_correlation` |
+| Population BFs | none | `population`, `random`, `individual`, `random_correlation`, `population_correlation` |
 | Per-subject BF | `component` | none |
 | Saved | one subject at a time | one result for all subjects |
 
@@ -217,6 +222,7 @@ prior = {
     "random": lognormal(median=0.5, factor=10),              # SD of subject deviations
     "condition": lognormal(median=0.5, factor=10),           # condition patterns
     "random_correlation": lkj(1),                            # correlation of deviations
+    "population_correlation": lkj(1),                        # correlation of population patterns
 }
 ```
 
@@ -226,6 +232,11 @@ on the log scale (with `factor=10`, 68% of the prior lies between 0.05 and
 log(0.5) = -0.69 and log(10) = 2.30. µV are converted to each fit's units with
 the pooled noise SD of the bin. `lkj(1)` is uniform over correlation
 matrices; larger `eta` favors correlations near 0.
+
+`population_correlation` (hierarchical, two or more components) lets the
+population patterns of different components share electrodes a priori.
+`constant(0)` instead fixes them as independent, which with a few subjects
+pulls `population` similarity toward 0.
 
 Pass only the classes you change; omitted classes keep their defaults:
 
@@ -240,8 +251,9 @@ pipeline.estimate_hierarchical_slopes(
 
 Classes the formula does not contain are rejected (for example `random`
 without a subject term). `estimate_subject_slopes()` has the classes
-`component` (slope patterns) and `condition`. Only `lognormal()` for sizes and
-`lkj()` for correlations are available. Arguments of `lognormal()` are
+`component` (slope patterns) and `condition`. Only `lognormal()` for sizes,
+`lkj()` for correlations and `constant(0)` for `population_correlation` are
+available. Arguments of `lognormal()` are
 keyword-only, because brms's positional arguments mean the log-scale mean and
 SD.
 
@@ -269,12 +281,23 @@ keeps all its terms.
 | `population` | M11 vs M01 | Is there a pattern shared by the population? |
 | `random` | M11 vs M10 | Do people differ from the shared pattern (BF for the SD of subject deviations)? |
 | `individual` | M01 vs M00 | Do people have patterns at all, shared or not? |
-| `random_correlation` | free vs 0 | Are two components' deviations correlated across people (`\|` only)? |
+| `random_correlation` | free vs 0 | Do people's deviations from two population patterns correlate (`\|` only)? |
+| `population_correlation` | `lkj` vs `constant(0)` | Is the correlation of the two population patterns different from 0? |
 
 `random` and `individual` are computed for components with subject
 deviations and need a subject term. `random_correlation` tests one pair at a
 time with the other correlations free, and needs `|` with at least two
-components in the subject term.
+components in the subject term. It tests the deviation correlation (see
+[Consistency and similarity](#consistency-and-similarity-hierarchical)), not
+within-person similarity, which has no BF.
+
+`population_correlation` also tests one pair at a time with the other
+correlations free, and needs an `lkj()` `population_correlation` prior. Like
+`population` similarity, it is about the overlap of topographies, not a shared process. Its precision is set
+by the number of channels, not subjects: in a simulation with 80 subjects and
+28 channels, the correlation's interval was about [-.36, .40] while
+`population` similarity was [-.01, .08]. So it stays modest however many
+subjects there are; read overlap from `population` similarity.
 
 **Reading `population` next to `individual`.** `population` asks whether the
 average person shows the pattern; `individual` asks whether people show
@@ -301,12 +324,27 @@ it tests whether every subject shows some pattern.
   BF from its posterior draws. Against the exact method, errors were below
   0.4 log units where |log BF| < 5.
 - `"bridge"` fits each reduced model with bridge sampling (for
-  `random_correlation`, the model with that correlation fixed at 0). It is
+  `random_correlation` and `population_correlation`, the model with that
+  correlation fixed at 0). It is
   several times slower.
 
 BFs beyond about ±10 log units are strong evidence with either method, but
 with `"draws"` their exact value is imprecise; use `"bridge"` when exact
 values matter. Only the models the requested tests need are fitted.
+
+Correlation BFs (`random_correlation`, `population_correlation`) need care,
+and both cases below give a warning (the second whatever BFs are requested):
+
+- With `"draws"` they can overstate the evidence for a correlation. In EEG
+  data with 80 subjects and five components, a pair whose bridge log BF was
+  0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
+- With more than three correlated components (deviations with `|`, or
+  population patterns with an `lkj()` prior), `n_steps=2000` may not be
+  enough for the correlations to settle. Rerun with `n_steps=4000` and
+  compare the correlation intervals and BFs. A single short run cannot show
+  tails the sampler never reached, so no convergence statistic is reported
+  for this. The cutoff comes from a check on simulated and real EEG data, not
+  from a rule.
 
 ## Consistency and similarity (hierarchical)
 
@@ -318,19 +356,36 @@ for every component and bin, without a cut-off; when neither a shared nor an
 individual pattern is present the interval covers most of 0-1 and is
 uninformative.
 
-**Similarity** (`similarity_population`) compares two components' patterns
-by their cosine in the noise metric:
+**Similarity** (`similarity_population`) compares two components'
+topographies by their cosine in the noise metric. It describes overlap and
+sign at the scalp, not whether two codes share a process:
 
 - `population`: similarity of the two population patterns. Read it as overlap
   (interval away from 0; negative means the same electrodes with opposite
   sign), not identity: values are pulled toward 0 by uncertainty, so a value
   below 1 does not rule out a shared component. Lower consistency also pulls
-  similarity toward 0.
+  similarity toward 0. When codes are correlated, the posterior-mean patterns
+  in `patterns_population` blend the components, so read overlap from this
+  measure rather than by comparing those patterns.
 - `within_person` (`|` only): expected similarity of the two patterns within
-  one person, population plus deviations.
-- `random_correlation` (`|` only): the correlation of the two components'
-  subject deviations across people, the posterior of the parameter tested by
-  the `random_correlation` BF.
+  one person, population plus deviations. It mixes `population` similarity
+  and `random_correlation`, and has no BF.
+- `random_correlation` (`|` only): the correlation across people of their
+  deviations from the two population patterns, the parameter tested by the
+  `random_correlation` BF.
+
+**Reading `random_correlation`.** Like lme4's random-slope correlation, it is
+a between-person correlation: at each electrode, the correlation across
+people of their deviations from the population slopes of A and of B, pooled
+over electrodes. With one electrode it would ask whether people with a
+stronger-than-average effect of A also show a stronger-than-average effect of
+B. With many electrodes it mixes individual differences with topography. If
+people differ only in overall strength (a person shows both patterns 20% more
+strongly), their deviations are 0.2 times each population pattern; when the
+two population patterns have opposite signs at the same electrodes, the
+correlation is negative although the strengths go together. Read it with
+`population` similarity. With few subjects (5-20) its LKJ prior pulls it
+toward 0, so its BF is usually weak.
 
 ## The two functions
 
@@ -529,7 +584,7 @@ keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
 For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
-`bf_method`, `condition`, CV, `generalization`, trial selection, epoch
+`bf_method`, `n_steps`, `condition`, CV, `generalization`, trial selection, epoch
 preparation or seed) raise an error unless
 `recompute="all"` or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.
@@ -622,7 +677,7 @@ Details:
 - **Similarity.** `measure` is `population`, `within_person` or
   `random_correlation`; the last two only with `|`.
 - **BFs.** `test` is a requested test name; `component_b` is set only for
-  `random_correlation`.
+  `random_correlation` and `population_correlation`.
 - **Diagnostics.** One row per sampled parameter, named `class[predictor]`
   (for example `population[color]`, `random_correlation[color,number]`).
   `effective_draws` is the effective number of posterior draws;
