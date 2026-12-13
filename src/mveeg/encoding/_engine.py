@@ -586,10 +586,19 @@ def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> 
     The same sampler as ``integrate_bridge``; the first half of the steps is
     warm-up. Used where only posterior summaries are needed.
     """
+    return posterior_sample(model, n_steps, seed)[0]
+
+
+def posterior_sample(
+    model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
+    """``posterior_draws`` plus the effective number of draws of each sampled coordinate."""
     if model.dim == 0:
-        return np.zeros((1, 0))
+        return np.zeros((1, 0)), np.zeros(0)
     chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
-    return chain[n_steps // 2 :].reshape(-1, model.dim)
+    keep = chain[n_steps // 2 :]
+    ess = np.array([ess_1d(keep[..., j]) for j in range(model.dim)])
+    return keep.reshape(-1, model.dim), ess
 
 
 def integrate_bridge(
@@ -646,7 +655,14 @@ def integrate_bridge(
 
 
 def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:
-    """log p(y | reduced) - log p(y | full) from posterior draws of the full model.
+    """log p(y | reduced) - log p(y | full) from posterior draws of the full model."""
+    return float(np.mean(nested_log_bf_halves(full, draws, reduced, lq1)))
+
+
+def nested_log_bf_halves(
+    full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None
+) -> tuple[float, float]:
+    """The two half-sample estimates whose mean is ``nested_log_bf``.
 
     Identity (Meng & Wong 1996; Gelman & Meng 1998; Chen & Shao 1997):
     c0/c1 = E_1[q0/q1], with q1 the full unnormalized posterior and
@@ -674,7 +690,7 @@ def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | Non
             lw = 0.0
         lr = lq0[use] + lw - lq1[use]
         ests.append(float(logsumexp(lr) - np.log(len(lr))))
-    return float(np.mean(ests))
+    return ests[0], ests[1]
 
 
 # ---------------------------------------------------------------------------

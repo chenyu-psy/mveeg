@@ -539,7 +539,7 @@ subject is in their own noise units.
 **Results.** One row per bin (`time`) or segment (`segment`) and `by` level
 with columns `hypothesis` (the `name`), `component`, the `by` columns,
 `estimate`, `lo`, `hi` (posterior mean and 95% interval of the effect),
-`log_bf` and `probability`:
+`log_bf`, `probability`, `effective_draws` and `half_split`:
 
 - `=` gives the natural-log BF of an effect versus none, with the subject
   deviations kept in both models, so people may still differ around an
@@ -547,6 +547,9 @@ with columns `hypothesis` (the `name`), `component`, the `by` columns,
 - `>` and `<` give `probability`, the posterior probability of the
   hypothesis, and `log_bf`, the log ratio of the probabilities of the
   hypothesis and its opposite.
+- `effective_draws` is the smallest effective number of posterior draws
+  among the sampled variances; `half_split` is the absolute difference
+  between the log BFs from the two halves of the draws.
 
 Test hypotheses only where the slopes show the pattern (for example, the
 `individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are
