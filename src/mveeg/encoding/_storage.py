@@ -139,10 +139,10 @@ def initialize_subject_store(
     seed: int,
     config: dict[str, object],
     fingerprint: str,
-    priors: pd.DataFrame,
+    priors: pd.DataFrame | None,
     reset: bool,
 ) -> None:
-    """Create or reset the analysis, subjects and priors tables."""
+    """Create or reset the analysis, subjects and (with ``priors``) priors tables."""
 
     initialize_result_file(
         path,
@@ -153,7 +153,7 @@ def initialize_subject_store(
         config=config,
         fingerprint=fingerprint,
         reset=reset,
-        support={"priors": priors},
+        support=None if priors is None else {"priors": priors},
     )
 
 
