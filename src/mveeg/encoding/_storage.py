@@ -1,4 +1,4 @@
-"""Encoding DuckDB schemas: per-subject and hierarchical slope result files."""
+"""Encoding DuckDB schemas: slope and expression result files."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from .._provenance import jsonable
@@ -63,6 +64,18 @@ RESULT_COLUMNS = {
         "status",
         "message",
     ),
+    # Expression files: per-subject scores
+    "expression_subjects": ("subject_index", "epoch_index", "time", "component", "expression"),
+    "generalization_subjects": (
+        "subject_index",
+        "condition",
+        "component",
+        "train_time",
+        "test_time",
+        "expression",
+        "n_trials",
+    ),
+    "channel_noise_subjects": ("subject_index", "time", "noise_sd", "n_channels"),
 }
 SUBJECT_TABLES = (
     "trials",
@@ -70,6 +83,13 @@ SUBJECT_TABLES = (
     "sizes_subjects",
     "bayes_factors_subjects",
     "diagnostics_subjects",
+    "design_diagnostics",
+)
+EXPRESSION_SUBJECT_TABLES = (
+    "trials",
+    "expression_subjects",
+    "generalization_subjects",
+    "channel_noise_subjects",
     "design_diagnostics",
 )
 TRIAL_PREFIX = ("subject_index", "epoch_index")
@@ -155,7 +175,7 @@ def _drop_all(connection) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Subject file (estimate_subject_slopes)
+# Files saved one subject at a time (subject slopes, expression)
 
 
 def initialize_subject_store(
@@ -192,8 +212,10 @@ def initialize_subject_store(
             raise
 
 
-def mark_pending(path: Path, subject: str, fingerprint: str) -> None:
-    _mark_pending(path, subject, fingerprint, subject_tables=SUBJECT_TABLES)
+def mark_pending(
+    path: Path, subject: str, fingerprint: str, *, subject_tables: tuple[str, ...]
+) -> None:
+    _mark_pending(path, subject, fingerprint, subject_tables=subject_tables)
 
 
 def write_subject(
@@ -203,11 +225,13 @@ def write_subject(
     fingerprint: str,
     trials: pd.DataFrame,
     tables: dict[str, pd.DataFrame],
-    predictors: pd.DataFrame,
-    channels: pd.DataFrame,
-    time_bins: pd.DataFrame,
+    support: dict[str, pd.DataFrame],
 ) -> None:
-    """Write one complete subject in a transaction."""
+    """Write one complete subject in a transaction.
+
+    ``support`` holds predictors, channels and time_bins, which every subject
+    of the file must share.
+    """
 
     require_trial_prefix(trials, TRIAL_PREFIX)
     for name, table in tables.items():
@@ -215,7 +239,7 @@ def write_subject(
     with duckdb.connect(str(path)) as connection:
         connection.execute("BEGIN TRANSACTION")
         try:
-            _write_support(connection, predictors, channels, time_bins)
+            _write_support(connection, **support)
             insert_frame(connection, "trials", trials)
             for name, table in tables.items():
                 insert_frame(connection, name, table)
@@ -295,6 +319,74 @@ def write_hierarchical(
             raise
 
 
+# ---------------------------------------------------------------------------
+# Trial scores of the expression file
+
+
+def read_expression_scores(
+    path: Path, *, component: str, segments: dict[str, list[float]]
+) -> dict[str, object]:
+    """Configuration, trials, trial scores and channel noise of the complete subjects.
+
+    ``scores`` has one row per trial and time bin (``time``) or, with
+    ``segments``, per trial and segment (``segment``): each trial's scores
+    averaged over the bins whose centers lie in the segment.
+    """
+
+    row = read_analysis(path, recompute="changed") if path.exists() else None
+    config = json.loads(row["config"]) if row is not None else {}
+    if config.get("analysis") != "expression":
+        raise ValueError(f"{path} is not a result of estimate_expression().")
+    complete = "SELECT subject_index FROM subjects WHERE status = 'complete'"
+    with duckdb.connect(str(path), read_only=True) as connection:
+        if not table_exists(connection, "expression_subjects"):
+            raise ValueError(f"{path} has no scored subjects; run estimate_expression().")
+        trials = connection.execute(
+            f"SELECT * FROM trials WHERE subject_index IN ({complete})"
+        ).df()
+        noise = connection.execute(
+            f"SELECT * FROM channel_noise_subjects WHERE subject_index IN ({complete}) "
+            "ORDER BY subject_index, time"
+        ).df()
+        scores = f"""
+            SELECT subject_index, epoch_index, time, expression FROM expression_subjects
+            WHERE component = ? AND subject_index IN ({complete})
+        """
+        if not segments:
+            frame = connection.execute(
+                f"SELECT * FROM ({scores}) ORDER BY time, subject_index, epoch_index",
+                [component],
+            ).df()
+        else:
+            times = np.array(
+                [time for (time,) in connection.execute("SELECT time FROM time_bins").fetchall()]
+            )
+            frames = []
+            for name, (start, end) in segments.items():
+                if not ((times >= start) & (times <= end)).any():
+                    raise ValueError(
+                        f"Segment {name!r} ({start}, {end}) ms contains no time bin center."
+                    )
+                frames.append(
+                    connection.execute(
+                        f"""
+                        SELECT subject_index, epoch_index, ? AS segment,
+                            AVG(expression) AS expression
+                        FROM ({scores}) WHERE time BETWEEN ? AND ?
+                        GROUP BY subject_index, epoch_index
+                        ORDER BY subject_index, epoch_index
+                        """,
+                        [name, component, start, end],
+                    ).df()
+                )
+            frame = pd.concat(frames, ignore_index=True)
+    if frame.empty:
+        raise ValueError(
+            f"component {component!r} is not a component of formula {config['formula']!r}."
+        )
+    return {"config": config, "trials": trials, "scores": frame, "noise": noise}
+
+
 __all__ = [
     "completed_subjects",
     "initialize_subject_store",
@@ -302,6 +394,7 @@ __all__ = [
     "mark_pending",
     "priors_table",
     "read_analysis",
+    "read_expression_scores",
     "result_path",
     "subject_state",
     "write_hierarchical",

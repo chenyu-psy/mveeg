@@ -1,4 +1,4 @@
-"""Encoding pipeline: formula grammar, priors, Bayesian slope fits, and DuckDB contract."""
+"""Encoding pipeline: formula grammar, priors, slope fits, expression, and DuckDB contract."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
 from mveeg.encoding import EncodingPipeline, init_pipeline, lkj, lognormal
 from mveeg.encoding._engine import residual_basis
+from mveeg.encoding._expression import assign_folds, expression_filters
+from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
 from mveeg.encoding._prepare import build_design, parse_formula
 from mveeg.encoding._priors import LKJ, LogNormal, resolve_priors
 from mveeg.encoding._slopes import FitSettings, design_transform, fit_bin, subject_statistics
@@ -658,3 +660,361 @@ def test_hierarchical_condition_codes_must_match_between_subjects(tmp_path):
         pipeline.estimate_hierarchical_slopes(
             formula="a + b + (1 | condition)", file=tmp_path / "x.duckdb", progress=False
         )
+
+
+# ---------------------------------------------------------------------------
+# Expression: scoring and hypothesis pieces
+
+
+def test_folds_are_stratified_and_need_enough_training_trials():
+    labels = np.repeat(np.array(["A", "B", "P"]), [11, 9, 2])
+    training = labels != "P"
+    fold = assign_folds(labels, training, folds=3, seed=1)
+    for value in ("A", "B"):
+        counts = np.bincount(fold[labels == value], minlength=3)
+        assert counts.max() - counts.min() <= 1, value
+    # Expression-only trials may have fewer trials than folds; training conditions may not.
+    with pytest.raises(ValueError, match="fewer than folds=3"):
+        assign_folds(labels, np.ones(len(labels), bool), folds=3, seed=1)
+
+
+def test_expression_filters_give_unit_noise_and_project_on_the_pattern():
+    rng = np.random.default_rng(0)
+    root = rng.normal(size=(4, 4))
+    sigma = root @ root.T + 4 * np.eye(4)
+    beta = rng.normal(size=(2, 4))
+    filters = expression_filters(beta, sigma)
+    # Noise with covariance Sigma scores with SD 1; the pattern scores sqrt(b' inv(S) b).
+    assert np.einsum("kp,pq,kq->k", filters, sigma, filters) == pytest.approx([1, 1])
+    expected = np.sqrt(np.einsum("kp,kp->k", beta, np.linalg.solve(sigma, beta.T).T))
+    assert np.einsum("kp,kp->k", filters, beta) == pytest.approx(expected)
+
+
+def test_hypotheses_parse_to_linear_weights():
+    parsed = parse_hypothesis("COLOR - NUMBER > 0")
+    assert (parsed.test, parsed.weights) == (">", {"COLOR": 1.0, "NUMBER": -1.0})
+    parsed = parse_hypothesis("2 * (`SS2/COLOR` - a:b) / 4 = `6`")
+    assert parsed.test == "="
+    assert parsed.weights == {"SS2/COLOR": 0.5, "a:b": -0.5, "6": -1.0}
+    for text, message in [
+        ("a - b", "exactly one"),
+        ("a - b > 1", "compare its terms with 0"),
+        ("a * b = 0", "linear"),
+        ("a / b = 0", "divide only"),
+        ("(a - b = 0", "parentheses"),
+        ("1 = 1", "names no coefficient"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            parse_hypothesis(text)
+
+
+def test_contrast_weights_from_levels_and_from_a_formula():
+    rows = pd.DataFrame(
+        {"label": ["1C", "2C", "3C", "N"], "kind": ["C", "C", "C", "N"], "count": [1, 2, 3, 0]}
+    )
+    conditions = ["N", "1C", "2C", "3C", "X"]  # all scored conditions; X is outside the rows
+    w = contrast_weights(
+        parse_hypothesis("C - N = 0"),
+        rows,
+        conditions,
+        condition="label",
+        factor="kind",
+        formula=None,
+    )
+    assert w == pytest.approx([-1, 1 / 3, 1 / 3, 1 / 3, 0])
+    # A numeric level matches its name ("2" is the level 2).
+    w = contrast_weights(
+        parse_hypothesis("`2` - `0` = 0"),
+        rows,
+        conditions,
+        condition="label",
+        factor="count",
+        formula=None,
+    )
+    assert w == pytest.approx([-1, 0, 1, 0, 0])
+    with pytest.raises(ValueError, match="sum to 1, not 0"):
+        contrast_weights(
+            parse_hypothesis("C = 0"),
+            rows,
+            conditions,
+            condition="label",
+            factor="kind",
+            formula=None,
+        )
+    with pytest.raises(ValueError, match="not a level"):
+        contrast_weights(
+            parse_hypothesis("Z - N = 0"),
+            rows,
+            conditions,
+            condition="label",
+            factor="kind",
+            formula=None,
+        )
+    # Formula: w' mu is the regression slope of the condition means on the code.
+    w = contrast_weights(
+        parse_hypothesis("count = 0"),
+        rows,
+        conditions,
+        condition="label",
+        factor=None,
+        formula="count",
+    )
+    mu = {"N": 0.5, "1C": 0.9, "2C": 1.6, "3C": 2.0, "X": 7.0}
+    slope = np.polyfit(rows["count"], rows["label"].map(mu), 1)[0]
+    assert w @ np.array([mu[c] for c in conditions]) == pytest.approx(slope)
+    with pytest.raises(ValueError, match="not a term"):
+        contrast_weights(
+            parse_hypothesis("kind = 0"),
+            rows,
+            conditions,
+            condition="label",
+            factor=None,
+            formula="count",
+        )
+
+
+def _contrast_data(effect, seed, *, subjects=8, codes=(0.0, 1.0, 2.0, 3.0)):
+    """Trial scores: noise SD near 1 for every subject, as held-out scores have."""
+    rng = np.random.default_rng(seed)
+    codes = np.asarray(codes)
+    values, subject, labels = [], [], []
+    for s in range(subjects):
+        means = rng.normal(0, 0.2) + (effect + 0.05 * rng.normal()) * codes
+        condition = np.repeat(np.arange(len(codes)), 40)
+        noise = np.exp(0.2 * rng.normal()) * rng.normal(size=len(condition))
+        values.append(means[condition] + noise)
+        subject.append(np.full(len(condition), s))
+        labels.append(condition)
+    w = np.linalg.pinv(np.column_stack([np.ones(len(codes)), codes]))[1]
+    x = {c: w[c] / (w @ w) for c in range(len(codes))}
+    return np.concatenate(values), np.concatenate(subject), np.concatenate(labels), x
+
+
+def test_contrast_fit_recovers_the_effect_and_its_evidence():
+    priors = {name: lognormal() for name in ("population", "random", "condition")}
+    arguments = {"priors": priors, "prior_scale": 1.0, "seed": 0}
+    large = fit_contrast(*_contrast_data(0.4, seed=1), test="=", **arguments)
+    assert large["lo"] < 0.4 < large["hi"] and large["lo"] > 0
+    assert large["log_bf"] > 3 and np.isnan(large["probability"])
+    null = fit_contrast(*_contrast_data(0.0, seed=2), test="=", **arguments)
+    assert null["lo"] < 0 < null["hi"] and null["log_bf"] < 0
+    upper = fit_contrast(*_contrast_data(0.4, seed=1), test=">", **arguments)
+    lower = fit_contrast(*_contrast_data(0.4, seed=1), test="<", **arguments)
+    assert upper["probability"] > 0.99 and lower["probability"] < 0.01
+    assert upper["log_bf"] == pytest.approx(-lower["log_bf"])
+    # Two conditions: no condition term outside the contrast.
+    two = fit_contrast(*_contrast_data(0.4, seed=3, codes=(0.0, 1.0)), test="=", **arguments)
+    assert two["lo"] < 0.4 < two["hi"]
+
+
+# ---------------------------------------------------------------------------
+# estimate_expression
+
+
+EXPRESSION = {"formula": "a + b", "condition": "condition", "progress": False}
+
+
+def _expression_pipeline(dataset):
+    pipeline = _pipeline(dataset).setup_cv(folds=3, seed=5, expression_only={"condition": ["P"]})
+    return pipeline.transform_metadata(
+        a=lambda frame: frame["condition"].isin(["A", "AB"]).astype(float),
+        b=lambda frame: frame["condition"].isin(["B", "AB"]).astype(float),
+        has_b=lambda frame: np.where(frame["condition"].isin(["B", "AB"]), "yes", "no"),
+    )
+
+
+@pytest.fixture(scope="module")
+def expression_file(tmp_path_factory):
+    root = tmp_path_factory.mktemp("expression")
+    dataset = _build_dataset(root / "dataset", ["001", "002", "003"])
+    file = root / "expression.duckdb"
+    _expression_pipeline(dataset).estimate_expression(
+        **EXPRESSION, generalization=True, file=file, seed=3
+    )
+    return dataset, file
+
+
+def test_expression_writes_the_documented_tables(expression_file):
+    _dataset, file = expression_file
+    expected = {
+        "expression_subjects",
+        "generalization_subjects",
+        "channel_noise_subjects",
+        "design_diagnostics",
+    }
+    assert _tables(file) == expected | SUPPORT_TABLES
+    for table in expected:
+        assert _columns(file, table) == RESULT_COLUMNS[table], table
+    with duckdb.connect(str(file), read_only=True) as connection:
+        config = json.loads(
+            connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
+        )
+        trials = connection.execute("SELECT * FROM trials").df()
+        scores = connection.execute(
+            "SELECT e.*, t.condition FROM expression_subjects e "
+            "JOIN trials t USING (subject_index, epoch_index)"
+        ).df()
+        grid = connection.execute("SELECT * FROM generalization_subjects").df()
+    assert config["analysis"] == "expression" and config["condition"] == "condition"
+    assert config["cv"] == {"folds": 3, "seed": 5, "expression_only": {"condition": ["P"]}}
+    assert list(trials.columns[:3]) == ["subject_index", "epoch_index", "fold"]
+    assert set(trials["fold"]) == {1, 2, 3}
+    # Every trial is scored once per bin and component, expression-only trials too.
+    assert len(scores) == len(trials) * 2 * 2 and scores["expression"].notna().all()
+    means = scores.groupby(["component", "condition"])["expression"].mean()
+    assert means["a", "A"] > means["a", "B"] + 1 and means["b", "B"] > means["b", "A"] + 1
+    # Diagonal of the generalization grid: mean score of the condition at that time.
+    diagonal = grid[grid["train_time"] == grid["test_time"]].set_index(
+        ["subject_index", "condition", "component", "train_time"]
+    )["expression"]
+    direct = scores.groupby(["subject_index", "condition", "component", "time"])[
+        "expression"
+    ].mean()
+    assert diagonal.sort_index().to_numpy() == pytest.approx(direct.sort_index().to_numpy())
+
+
+def test_expression_reuses_subjects_and_rejects_setting_changes(
+    expression_file, tmp_path, monkeypatch
+):
+    dataset, saved = expression_file
+    file = tmp_path / "expression.duckdb"
+    file.write_bytes(saved.read_bytes())
+    pipeline = _expression_pipeline(dataset)
+
+    def fail_prepare(*args, **kwargs):
+        raise AssertionError("unchanged subjects must not be rescored")
+
+    monkeypatch.setattr(encoding_pipeline, "_prepare_subject", fail_prepare)
+    arguments = {**EXPRESSION, "generalization": True, "file": file}
+    pipeline.estimate_expression(**arguments, recompute="changed")
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_expression(**{**arguments, "formula": "a"})
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.setup_cv(folds=2).estimate_expression(**arguments)
+
+
+def test_expression_validates_cv_and_conditions(tmp_path):
+    dataset = _build_dataset(tmp_path / "dataset", ["001"])
+    pipeline = _pipeline(dataset)
+    for folds, error in [(1, ValueError), (2.0, TypeError), (True, TypeError)]:
+        with pytest.raises(error):
+            pipeline.setup_cv(folds=folds)
+    with pytest.raises(ValueError, match="seed must be"):
+        pipeline.setup_cv(seed=-1)
+    # P has 6 trials and here enters fitting, so 7 folds cannot all contain it.
+    with pytest.raises(RuntimeError, match="fewer than folds=7"):
+        pipeline.setup_cv(folds=7).estimate_expression(
+            formula="a + b + (1 | condition)",
+            condition="condition",
+            file=tmp_path / "e.duckdb",
+            progress=False,
+        )
+    with pytest.raises(ValueError, match="condition must be"):
+        pipeline.estimate_expression(
+            formula="a + b", condition="", file=tmp_path / "f.duckdb", progress=False
+        )
+
+
+# ---------------------------------------------------------------------------
+# test_hypothesis
+
+
+def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
+    dataset, file = expression_file
+    pipeline = _expression_pipeline(dataset)
+    bins = pipeline.test_hypothesis(
+        name="a_vs_b", component="a", hypothesis="A - B > 0", file=file, progress=False
+    )
+    assert list(bins.columns) == [
+        "hypothesis",
+        "component",
+        "time",
+        "estimate",
+        "lo",
+        "hi",
+        "log_bf",
+        "probability",
+    ]
+    assert bins["time"].tolist() == [25, 75]
+    # Three subjects: clear but not decisive.
+    assert (bins["estimate"] > 0).all() and (bins["probability"] > 0.8).all()
+
+    # Segments replace the bins; a one-bin segment is that bin up to sampling noise.
+    segments = pipeline.test_hypothesis(
+        name="a_vs_b",
+        component="a",
+        hypothesis="A - B > 0",
+        segments={"early": (0, 40), "all": (0, 100)},
+        file=file,
+        progress=False,
+    )
+    assert "time" not in segments and segments["segment"].tolist() == ["early", "all"]
+    early = segments.set_index("segment").loc["early", "estimate"]
+    assert early == pytest.approx(bins.set_index("time").loc[25, "estimate"], rel=0.1)
+
+    # Within each has_b group: A vs the expression-only P, and AB vs B.
+    by = pipeline.test_hypothesis(
+        name="a_within_b",
+        component="a",
+        hypothesis="a = 0",
+        formula="a",
+        by="has_b",
+        conditions=["A", "B", "AB", "P"],
+        file=file,
+        progress=False,
+    )
+    assert by[["has_b", "time"]].values.tolist() == [
+        ["no", 25],
+        ["yes", 25],
+        ["no", 75],
+        ["yes", 75],
+    ]
+    assert (by["log_bf"] > 1).all() and by["probability"].isna().all()
+    # With A, B and AB, the formula term b is the contrast AB - A (B gets weight 0).
+    formula = pipeline.test_hypothesis(
+        name="b_term",
+        component="b",
+        hypothesis="b = 0",
+        formula="a + b",
+        conditions=["A", "B", "AB"],
+        file=file,
+        progress=False,
+        n_jobs=2,
+    )
+    levels = pipeline.test_hypothesis(
+        name="b_term", component="b", hypothesis="AB - A = 0", file=file, progress=False
+    )
+    # Weights equal up to round-off, which the sampler turns into sampling noise.
+    assert formula["estimate"].to_numpy() == pytest.approx(levels["estimate"], rel=0.15)
+    assert formula["log_bf"].to_numpy() == pytest.approx(levels["log_bf"], abs=1.0)
+    assert (formula["estimate"] > 0).all() and (formula["log_bf"] > 1).all()
+    prior = pipeline.test_hypothesis(
+        name="b_term",
+        component="b",
+        hypothesis="AB - A = 0",
+        prior={"population": lognormal(median=20.0)},
+        file=file,
+        progress=False,
+    )
+    assert not np.allclose(prior["log_bf"], levels["log_bf"])
+
+
+def test_hypothesis_validates_arguments(expression_file, tmp_path):
+    dataset, file = expression_file
+    pipeline = _expression_pipeline(dataset)
+    base = {"name": "h", "component": "a", "hypothesis": "A - B = 0", "file": file}
+    for arguments, error, message in [
+        ({"name": ""}, ValueError, "name must be"),
+        ({"factor": "a", "formula": "a"}, ValueError, "not both"),
+        ({"component": "c"}, ValueError, "not a component"),
+        ({"hypothesis": "A = 0"}, ValueError, "sum to 1, not 0"),
+        ({"conditions": ["A", "Q"]}, ValueError, "not conditions"),
+        ({"segments": {"none": (200, 300)}}, ValueError, "contains no time bin"),
+        ({"prior": {"component": lognormal()}}, ValueError, "no prior class"),
+    ]:
+        with pytest.raises(error, match=message):
+            pipeline.test_hypothesis(**{**base, **arguments, "progress": False})
+    slopes = tmp_path / "slopes.duckdb"
+    pipeline.estimate_subject_slopes(formula="a + b", file=slopes, progress=False)
+    with pytest.raises(ValueError, match="not a result of estimate_expression"):
+        pipeline.test_hypothesis(**{**base, "file": slopes, "progress": False})
