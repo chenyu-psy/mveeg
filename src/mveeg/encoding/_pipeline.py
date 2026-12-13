@@ -431,7 +431,9 @@ class EncodingPipeline(ModelPipeline):
         ``=`` gives the log BF of an effect versus none, both models keeping
         the subject deviations (``log_bf`` > 0 favors an effect); ``>`` and
         ``<`` give the posterior probability and the log ratio of the
-        probabilities of the hypothesis and its opposite. Prior classes are
+        probabilities of the hypothesis and its opposite. ``effective_draws``
+        and ``half_split`` check the sampler, as in the slopes diagnostics.
+        Prior classes are
         ``"population"``, ``"random"`` and ``"condition"``, in µV per code SD
         as for the slopes and converted per bin with the subjects' channel
         noise SDs.
@@ -520,7 +522,10 @@ class EncodingPipeline(ModelPipeline):
         )
         columns = ["hypothesis", "component", *by, unit, "estimate", "lo", "hi"]
         records = [{**key, **result} for key, result in zip(keys, results, strict=True)]
-        frame = pd.DataFrame.from_records(records, columns=[*columns, "log_bf", "probability"])
+        frame = pd.DataFrame.from_records(
+            records,
+            columns=[*columns, "log_bf", "probability", "effective_draws", "half_split"],
+        )
         return frame.astype({unit: "int64" if unit == "time" else "string"})
 
     def _score_subjects(

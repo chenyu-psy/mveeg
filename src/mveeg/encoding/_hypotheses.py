@@ -30,7 +30,14 @@ import pandas as pd
 from scipy import stats as scipy_stats
 from scipy.special import logsumexp
 
-from ._engine import BinStats, Model, nested_log_bf, normalize, pooled_noise_sd, posterior_draws
+from ._engine import (
+    BinStats,
+    Model,
+    nested_log_bf_halves,
+    normalize,
+    pooled_noise_sd,
+    posterior_sample,
+)
 from ._prepare import check_component_identifiability, parse_formula
 from ._priors import LogNormal
 from ._slopes import (
@@ -291,12 +298,15 @@ def fit_contrast(
     test: str,
     seed: int,
 ) -> dict[str, float]:
-    """Estimate, 95% interval and evidence of one contrast in one bin or segment.
+    """Estimate, 95% interval, evidence and diagnostics of one contrast in one bin or segment.
 
     ``values``, ``subjects`` and ``labels`` give every trial's score, subject
     and condition; ``x`` maps each condition to its code ``w_c / (w'w)``.
     ``priors`` (``"population"``, ``"random"``, ``"condition"``) are in µV per
     code SD and ``prior_scale`` converts them to expression units.
+    ``effective_draws`` is the smallest effective number of draws among the
+    sampled variances; ``half_split`` is the absolute difference between the
+    log BFs from the two halves of the draws.
     """
 
     conditions = {value: (float(code),) for value, code in x.items()}
@@ -339,7 +349,7 @@ def fit_contrast(
         bf_method="draws",
     )
     full = Model(BinStats(A, Bn, Cn.sum(0), int((n - 1).sum()), 1), _full_spec(settings, noise))
-    draws = posterior_draws(full, seed=seed)
+    draws, ess = posterior_sample(full, seed=seed)
     draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
 
     # Given the variances, beta is t(n_eff) (one channel) with scale sqrt(var Q / nu).
@@ -355,16 +365,25 @@ def fit_contrast(
     out = {"estimate": float(loc.mean()), "lo": float(lo), "hi": float(hi)}
     if test == "=":
         reduced = Model(full.stats, _without(full.spec, 0, pop=True))
-        out["log_bf"] = -nested_log_bf(full, draws, reduced)
+        halves = -np.array(nested_log_bf_halves(full, draws, reduced))
+        out["log_bf"] = float(halves.mean())
         out["probability"] = np.nan
-        return out
-    log_n = np.log(len(loc))
-    upper = logsumexp(scipy_stats.t.logsf(-loc / spread, nu)) - log_n
-    lower = logsumexp(scipy_stats.t.logcdf(-loc / spread, nu)) - log_n
-    if test == "<":
-        upper, lower = lower, upper
-    out["log_bf"] = float(upper - lower)
-    out["probability"] = float(np.exp(upper))
+    else:
+        # Directional: P(> 0) and P(< 0) averaged over draws, exact given each draw.
+        upper = scipy_stats.t.logsf(-loc / spread, nu)
+        lower = scipy_stats.t.logcdf(-loc / spread, nu)
+        if test == "<":
+            upper, lower = lower, upper
+
+        def log_ratio(part):
+            return float(logsumexp(upper[part]) - logsumexp(lower[part]))
+
+        half = len(loc) // 2
+        halves = np.array([log_ratio(slice(0, half)), log_ratio(slice(half, None))])
+        out["log_bf"] = log_ratio(slice(None))
+        out["probability"] = float(np.exp(logsumexp(upper) - np.log(len(loc))))
+    out["effective_draws"] = float(ess.min())
+    out["half_split"] = float(abs(halves[0] - halves[1]))
     return out
 
 

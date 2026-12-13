@@ -796,8 +796,10 @@ def test_contrast_fit_recovers_the_effect_and_its_evidence():
     large = fit_contrast(*_contrast_data(0.4, seed=1), test="=", **arguments)
     assert large["lo"] < 0.4 < large["hi"] and large["lo"] > 0
     assert large["log_bf"] > 3 and np.isnan(large["probability"])
+    assert large["effective_draws"] > 100 and large["half_split"] >= 0
     null = fit_contrast(*_contrast_data(0.0, seed=2), test="=", **arguments)
     assert null["lo"] < 0 < null["hi"] and null["log_bf"] < 0
+    assert null["half_split"] < 0.5
     upper = fit_contrast(*_contrast_data(0.4, seed=1), test=">", **arguments)
     lower = fit_contrast(*_contrast_data(0.4, seed=1), test="<", **arguments)
     assert upper["probability"] > 0.99 and lower["probability"] < 0.01
@@ -934,8 +936,11 @@ def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
         "hi",
         "log_bf",
         "probability",
+        "effective_draws",
+        "half_split",
     ]
     assert bins["time"].tolist() == [25, 75]
+    assert (bins["effective_draws"] > 100).all() and (bins["half_split"] >= 0).all()
     # Three subjects: clear but not decisive.
     assert (bins["estimate"] > 0).all() and (bins["probability"] > 0.8).all()
 
