@@ -340,9 +340,11 @@ and both cases below give a warning (the second whatever BFs are requested):
   0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
 - With more than three correlated components (deviations with `|`, or
   population patterns with an `lkj()` prior), `n_steps=2000` may not be
-  enough for the correlations to settle. The cutoff comes from a check on
-  real EEG data, not from a rule. Refit with a larger `n_steps` and compare
-  the correlation intervals.
+  enough for the correlations to settle. Rerun with `n_steps=4000` and
+  compare the correlation intervals and BFs. A single short run cannot show
+  tails the sampler never reached, so no convergence statistic is reported
+  for this. The cutoff comes from a check on simulated and real EEG data, not
+  from a rule.
 
 ## Consistency and similarity (hierarchical)
 

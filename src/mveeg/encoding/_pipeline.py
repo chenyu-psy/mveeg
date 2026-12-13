@@ -723,8 +723,7 @@ def _warn_complex_model(n_correlated: int, n_steps: int) -> None:
     if n_correlated > _SIMPLE_CORRELATED:
         warnings.warn(
             f"With {n_correlated} correlated components, n_steps={n_steps} may not be "
-            "enough for the correlations to settle; compare with a fit with a larger "
-            "n_steps.",
+            "enough for the correlations to settle; rerun with n_steps=4000 and compare.",
             stacklevel=3,
         )
 

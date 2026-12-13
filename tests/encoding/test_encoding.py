@@ -223,7 +223,7 @@ def test_correlation_bfs_for_every_pair_of_three_components():
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
-    with pytest.warns(UserWarning, match="With 4 correlated components, n_steps=2000"):
+    with pytest.warns(UserWarning, match="n_steps=2000 may not be.*n_steps=4000"):
         _warn_complex_model(4, 2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
