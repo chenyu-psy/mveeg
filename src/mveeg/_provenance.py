@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
@@ -88,11 +89,15 @@ def settings_fingerprint(config: Mapping[str, object] | str) -> str:
 
 
 def fingerprint_files(paths: Sequence[str | Path], *, root: str | Path) -> str:
-    """Fingerprint file paths, sizes, and mtimes relative to ``root``."""
+    """Fingerprint file paths, sizes, and mtimes relative to ``root``.
 
-    base = Path(root).expanduser().resolve()
+    Paths are compared as written, so a subject folder may be a symlink to data
+    stored elsewhere; size and mtime come from the linked file.
+    """
+
+    base = Path(os.path.abspath(Path(root).expanduser()))
     records: list[dict[str, object]] = []
-    for path in sorted(Path(item).expanduser().resolve() for item in paths):
+    for path in sorted(Path(os.path.abspath(Path(item).expanduser())) for item in paths):
         try:
             relative = path.relative_to(base)
         except ValueError as error:
