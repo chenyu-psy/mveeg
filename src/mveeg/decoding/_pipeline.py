@@ -8,13 +8,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from .._analysis.epochs import prepare_subject_epochs
 from .._analysis.jobs import resolve_n_jobs
 from .._analysis.pipeline import ModelPipeline
 from .._analysis.settings import cv_integers, resolve_seed, validate_seed
 from .._analysis.subjects import save_subjects
-from .._dataset.manifest import load_subject_epochs_and_metadata
-from .._dataset.metadata import assign_metadata_variables
 from .._results.store import check_analysis_settings, require_matching_trial_types
 from .._values import is_value_list, value_list
 from ._analysis import SubjectDecoding, decode_subject
@@ -263,13 +260,7 @@ def _prepare_subject(
     generalization: dict[str, list[object]] | None,
     store_metadata: list[str] | None,
 ) -> dict[str, object]:
-    epochs, metadata = load_subject_epochs_and_metadata(
-        pipeline._subject_dataset(subject),
-        subject,
-        preload=True,
-    )
-    if pipeline._metadata_variables:
-        metadata = assign_metadata_variables(metadata, pipeline._metadata_variables)
+    epochs, metadata = pipeline._load_subject(subject)
     selected, class_labels, evidence_labels, generalization_labels, rows = select_trials(
         metadata,
         target=target,
@@ -302,7 +293,7 @@ def _prepare_subject(
     trials = selected.loc[:, [*identity, *metadata_columns]].copy()
     trials.insert(2, "class", class_labels)
     trials.insert(3, "evidence_group", evidence_labels)
-    data, time_bins, channels = prepare_subject_epochs(epochs, rows, **pipeline._epoch_preparation)
+    data, time_bins, channels = pipeline._bin_epochs(epochs, rows)
 
     return {
         "data": data,

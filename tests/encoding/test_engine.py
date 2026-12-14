@@ -21,6 +21,8 @@ from mveeg.encoding._engine import (
     permuted_stats,
     posterior_draws,
     residual_basis,
+    sample_posterior,
+    variance_explained,
     within_similarity,
 )
 from mveeg.encoding._engine import pattern_similarity as population_similarity
@@ -414,3 +416,64 @@ def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
     assert basis.shape == (5, 2)
     np.testing.assert_allclose(np.column_stack([np.ones(5), codes]).T @ basis, 0, atol=1e-12)
     np.testing.assert_allclose(basis.T @ basis / 5, np.eye(2), atol=1e-12)
+
+
+def test_variance_explained_matches_truth_with_correlated_codes():
+    """R² of a well-measured subject: total and unique R² against the true values."""
+    rng = np.random.default_rng(4)
+    n, p = 3000, 8
+    X = rng.normal(size=(n, 2)) @ np.linalg.cholesky([[1, 0.7], [0.7, 1]]).T
+    M = rng.normal(size=(p, p))
+    Sigma = M @ M.T / p + np.eye(p)
+    beta = rng.normal(size=(2, p)) * [[0.4], [0.25]]
+    Y = X @ beta + rng.normal(size=(n, p)) @ np.linalg.cholesky(Sigma).T
+    st, _, Ls = _stats([Y], [X], 2)
+    model = Model(st, ModelSpec(pop_slopes=(True, True), sub_slopes=(False, False)))
+    draws = posterior_draws(model, seed=1)[::10]
+    C = st.A / n
+    r2 = variance_explained(model, draws, C, np.random.default_rng(2))
+    G = beta @ np.linalg.solve(Sigma, beta.T)
+    total = np.sum(G * C[0]) + p
+    truth = [np.sum(G * C[0]), *(np.diag(G) / np.diag(np.linalg.inv(C[0])))]
+    assert r2["population"].mean(0) == pytest.approx(np.array(truth) / total, rel=0.1)
+    # Without subject terms the individual level is the population level.
+    assert np.array_equal(r2["individual"], r2["population"])
+
+
+def test_variance_explained_separates_population_and_individual_patterns():
+    """No shared pattern but clear deviations: population R² near 0, individual R² at truth."""
+    rng = np.random.default_rng(6)
+    S, n, p, h = 15, 400, 8, 0.05
+    M = rng.normal(size=(p, p))
+    Lsig = np.linalg.cholesky(M @ M.T / p + np.eye(p))
+    Ys, Xs = [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 1))
+        dev = np.sqrt(h) * rng.normal(size=(1, p)) @ Lsig.T  # deviations shaped like the noise
+        Ys.append(x @ dev + rng.normal(size=(n, p)) @ Lsig.T)
+        Xs.append(x)
+    st, _, _ = _stats(Ys, Xs, 1)
+    model = Model(st, ModelSpec(pop_slopes=(True,), sub_slopes=(True,)))
+    draws = posterior_draws(model, seed=3)[::10]
+    C = st.A / n
+    r2 = variance_explained(model, draws, C, np.random.default_rng(4))
+    truth = np.mean(h * p * C[:, 0, 0] / (h * p * C[:, 0, 0] + p))
+    lo, hi = np.percentile(r2["individual"][:, 0], [2.5, 97.5])
+    assert lo < truth < hi
+    assert r2["population"][:, 0].mean() < 0.1 * truth
+    # One component: its unique R² is the total.
+    assert np.allclose(r2["individual"][:, 1], r2["individual"][:, 0])
+
+
+def test_saved_log_posterior_equals_recomputation():
+    # BFs from draws reuse the sampler's log posterior instead of evaluating it again.
+    st = _two_codes(1, S=3, d=0.5, c=0.0, rho=0.3)
+    spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=True)
+    model = Model(st, spec)
+    ev = integrate_bridge(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(ev.log_post, model.log_post(ev.draws))
+    post = sample_posterior(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(post.log_post, model.log_post(post.draws))
+    # Sampling without the bridge step gives the same draws as integrate_bridge.
+    np.testing.assert_array_equal(post.draws, ev.draws)
+    np.testing.assert_array_equal(post.ess, ev.ess)

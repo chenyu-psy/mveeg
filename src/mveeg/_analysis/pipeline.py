@@ -10,19 +10,22 @@ from os import PathLike
 from pathlib import Path
 from typing import Self
 
+import mne
 import numpy as np
 import pandas as pd
 
 from .._dataset.manifest import (
+    load_subject_epochs_and_metadata,
     load_validated_manifest,
     read_trial_schema,
     subject_input_fingerprint,
 )
-from .._dataset.metadata import validate_metadata_variables
+from .._dataset.metadata import assign_metadata_variables, validate_metadata_variables
 from .._dataset.selection import read_subject_selection
 from .._dataset.trials import merge_subject_types
 from .._results.store import delete_subject, subject_state
 from .._values import is_value_list, value_list
+from .epochs import prepare_subject_epochs
 
 DEFAULT_DROP_TYPES = ("eog", "eyegaze", "pupil", "misc")
 
@@ -208,6 +211,27 @@ class ModelPipeline:
         """Dataset root that holds one subject."""
 
         return self._subject_roots[subject]
+
+    def _load_subject(self, subject: str) -> tuple[mne.BaseEpochs, pd.DataFrame]:
+        """One subject's epochs and trial metadata after ``transform_metadata()``."""
+
+        epochs, metadata = load_subject_epochs_and_metadata(
+            self._subject_dataset(subject), subject, preload=True
+        )
+        if self._metadata_variables:
+            metadata = assign_metadata_variables(metadata, self._metadata_variables)
+        return epochs, metadata
+
+    def _bin_epochs(
+        self, epochs: mne.BaseEpochs, rows: np.ndarray
+    ) -> tuple[np.ndarray, pd.DataFrame, pd.DataFrame]:
+        """Selected trials ``rows`` cropped and binned by ``prepare_epochs()`` (data in volts).
+
+        Returns the data (trials, channels, bins), the time-bin table and the
+        channel table, as ``prepare_subject_epochs``.
+        """
+
+        return prepare_subject_epochs(epochs, rows, **self._epoch_preparation)
 
     def _included_subjects(self, *, stacklevel: int = 3) -> list[str]:
         """Subjects that ``subject_selection.tsv`` keeps; warns when none are left."""

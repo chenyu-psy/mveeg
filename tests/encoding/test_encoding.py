@@ -12,7 +12,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import mveeg.encoding._hypotheses as encoding_hypotheses
 import mveeg.encoding._pipeline as encoding_pipeline
+import mveeg.encoding._slopes as encoding_slopes
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
 from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, lognormal
@@ -287,10 +289,58 @@ def test_individual_bf_from_draws_uses_the_fit_without_the_population_pattern():
     assert 2 < bridge["b"] < 10  # a moderate BF, where errors can change a conclusion
 
 
+def test_full_model_bridge_runs_only_for_bridge_bfs(monkeypatch):
+    rng = np.random.default_rng(4)
+    S, n, p = 3, 150, 6
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 2))
+        y = x @ (0.2 * rng.normal(size=(2, p))) + rng.normal(size=(n, p))
+        x, y = x - x.mean(0), y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    calls = []
+    bridge = encoding_slopes.integrate_bridge
+
+    def record(model, **kwargs):
+        calls.append(model.dim)
+        return bridge(model, **kwargs)
+
+    monkeypatch.setattr(encoding_slopes, "integrate_bridge", record)
+
+    def fit(tests, method):
+        settings = FitSettings(
+            level="hierarchical",
+            components=("a", "b"),
+            random=("a", "b"),
+            correlated=False,
+            condition=None,
+            priors={"population": lognormal(), "random": lognormal()},
+            bf_tests=tests,
+            bf_method=method,
+            n_steps=200,
+        )
+        calls.clear()
+        rows = fit_bin(*data, settings=settings, scale=np.ones(2), seed=1)
+        return list(calls), rows
+
+    for tests, method in [((), "bridge"), (("population",), "draws")]:
+        used, rows = fit(tests, method)
+        assert used == []
+        assert set(rows["diagnostics"][0]) == {"parameter", "effective_draws"}
+    used, bridge_rows = fit(("population",), "bridge")
+    assert len(used) == 3  # full model and one reduced model per component
+    _, draws_rows = fit((), "draws")
+    # Same draws with or without the bridge step, so the summaries match.
+    assert bridge_rows["sizes"] == draws_rows["sizes"]
+
+
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
-    with pytest.warns(UserWarning, match="n_steps=2000 may not be.*n_steps=4000"):
+    with pytest.warns(UserWarning, match="iterations=2000 may not be.*iterations=4000"):
         _warn_complex_model(4, 2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -471,6 +521,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
     expected = {
         "patterns_subjects",
         "sizes_subjects",
+        "r2_subjects",
         "bayes_factors_subjects",
         "diagnostics_subjects",
         "design_diagnostics",
@@ -500,6 +551,12 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         ).fetchall()
         # 6 µV patterns against 2 µV noise: decisive evidence for both components.
         assert [c for c, _ in bf] == ["a", "b"] and all(v > 5 for _, v in bf)
+        r2 = connection.execute(
+            "SELECT measure, component, mean, lo, hi FROM r2_subjects WHERE time = 25 "
+            "ORDER BY measure, component NULLS FIRST"
+        ).fetchall()
+        assert [(m, c) for m, c, *_ in r2] == [("total", None), ("unique", "a"), ("unique", "b")]
+        assert all(0 <= lo <= mean <= hi <= 1 for *_, mean, lo, hi in r2)
         patterns = connection.execute(
             "SELECT predictor, channel, mean FROM patterns_subjects WHERE time = 25"
         ).df()
@@ -514,7 +571,8 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["n_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
+    assert config["sampler"]["iterations"] == 2000 and config["sampler"]["n_proposals"] == 5000
+    assert "n_steps" not in config["sampler"]
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
@@ -549,6 +607,8 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
         pipeline.estimate_subject_slopes(**{**arguments, "formula": "a"})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_subject_slopes(**arguments, iterations=1000)
     pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
@@ -567,6 +627,8 @@ def test_subject_slopes_validate_arguments(tmp_path):
         ({"recompute": "sometimes"}, ValueError, "recompute"),
         ({"prior": {"random": lognormal()}}, ValueError, "no prior class"),
         ({"seed": -1}, ValueError, "seed"),
+        ({"iterations": 50}, ValueError, "iterations must be an integer"),
+        ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
     ]
     for arguments, error, message in cases:
         with pytest.raises(error, match=message):
@@ -736,7 +798,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         "patterns_subjects",
         "deviations_subjects",
         "sizes_population",
-        "consistency_population",
+        "r2_population",
         "similarity_population",
         "bayes_factors_population",
         "noise_scales_subjects",
@@ -793,6 +855,20 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
             "SELECT time, EXP(AVG(LN(scale))) FROM noise_scales_subjects GROUP BY time"
         ).fetchall()
         assert all(value == pytest.approx(1.0) for _, value in noise)
+        r2 = connection.execute(
+            "SELECT level, measure, component, mean FROM r2_population WHERE time = 25 "
+            "ORDER BY level, measure, component NULLS FIRST"
+        ).fetchall()
+        assert [row[:3] for row in r2] == [
+            ("individual", "total", None),
+            ("individual", "unique", "a"),
+            ("individual", "unique", "b"),
+            ("population", "total", None),
+            ("population", "unique", "a"),
+            ("population", "unique", "b"),
+        ]
+        # A person's own pattern explains at least what the shared pattern explains.
+        assert r2[0][3] >= r2[3][3] > 0
         assert connection.execute(
             "SELECT class, eta FROM priors WHERE distribution = 'lkj' ORDER BY class"
         ).fetchall() == [("population_correlation", 3.0), ("random_correlation", 2.0)]
@@ -816,7 +892,7 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
         formula="a + b", bf_tests=["population"], bf_method="bridge", file=file, progress=False
     )
     tables = _tables(file)
-    assert "deviations_subjects" not in tables and "consistency_population" not in tables
+    assert "deviations_subjects" not in tables
     file = tmp_path / "independent.duckdb"
     pipeline.estimate_hierarchical_slopes(
         formula="a + b + (a || subject)", bf_tests=["random"], file=file, progress=False
@@ -827,9 +903,6 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
         ).fetchall() == [("population",)]
         assert connection.execute(
             "SELECT DISTINCT component FROM bayes_factors_population"
-        ).fetchall() == [("a",)]
-        assert connection.execute(
-            "SELECT DISTINCT component FROM consistency_population"
         ).fetchall() == [("a",)]
 
 
@@ -845,8 +918,8 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
-        ({"n_steps": 50}, "n_steps must be an integer"),
-        ({"n_steps": 1500.0}, "n_steps must be an integer"),
+        ({"iterations": 50}, "iterations must be an integer"),
+        ({"iterations": 1500.0}, "iterations must be an integer"),
         (
             {
                 "bf_tests": ["population_correlation"],
@@ -881,12 +954,12 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, n_steps=1000)
+        pipeline.estimate_hierarchical_slopes(**arguments, iterations=1000)
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
-    assert config["sampler"]["n_steps"] == 2000
+    assert config["sampler"]["iterations"] == 2000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)
@@ -1128,7 +1201,7 @@ def _contrast_data(effect, seed, *, subjects=8, codes=(0.0, 1.0, 2.0, 3.0)):
 
 def test_contrast_fit_recovers_the_effect_and_its_evidence():
     priors = {name: lognormal() for name in ("population", "random", "condition")}
-    arguments = {"priors": priors, "prior_scale": 1.0, "seed": 0}
+    arguments = {"priors": priors, "prior_scale": 1.0, "n_steps": 1000, "seed": 0}
     large = fit_contrast(*_contrast_data(0.4, seed=1), test="=", **arguments)
     assert large["lo"] < 0.4 < large["hi"] and large["lo"] > 0
     assert large["log_bf"] > 3 and np.isnan(large["probability"])
@@ -1343,6 +1416,23 @@ def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
     assert not np.allclose(prior["log_bf"], levels["log_bf"])
 
 
+def test_hypothesis_passes_iterations_to_the_sampler(expression_file, monkeypatch):
+    dataset, file = expression_file
+    pipeline = _expression_pipeline(dataset)
+    used = []
+    sample = encoding_hypotheses.posterior_sample
+
+    def record(model, n_steps, seed):
+        used.append(n_steps)
+        return sample(model, n_steps, seed)
+
+    monkeypatch.setattr(encoding_hypotheses, "posterior_sample", record)
+    base = {"name": "h", "component": "a", "hypothesis": "A - B = 0", "file": file}
+    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, progress=False)
+    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, iterations=400, progress=False)
+    assert used == [2000, 400]
+
+
 def test_hypothesis_validates_arguments(expression_file, tmp_path):
     dataset, file = expression_file
     pipeline = _expression_pipeline(dataset)
@@ -1355,6 +1445,8 @@ def test_hypothesis_validates_arguments(expression_file, tmp_path):
         ({"conditions": ["A", "Q"]}, ValueError, "not conditions"),
         ({"segments": {"none": (200, 300)}}, ValueError, "contains no time bin"),
         ({"prior": {"component": lognormal()}}, ValueError, "no prior class"),
+        ({"iterations": 50}, ValueError, "iterations must be an integer"),
+        ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
     ]:
         with pytest.raises(error, match=message):
             pipeline.test_hypothesis(**{**base, **arguments, "progress": False})

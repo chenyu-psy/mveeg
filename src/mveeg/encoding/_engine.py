@@ -421,21 +421,32 @@ def _vine_partials(w: np.ndarray) -> np.ndarray:
 
 
 @dataclass
-class Evidence:
-    """Result of one integration: log marginal likelihood and posterior draws.
+class Posterior:
+    """Retained posterior draws of one sampler run.
 
     ``draws`` holds the retained chain in step-major order, so
     ``draws.reshape(n_kept_steps, n_walkers, dim)`` recovers the chain.
+    ``log_post`` is each draw's unnormalized log posterior, as the sampler
+    computed it; ``ess`` is the effective number of draws of each sampled
+    coordinate.
+    """
+
+    draws: np.ndarray
+    log_post: np.ndarray
+    ess: np.ndarray
+    n_walkers: int
+
+
+@dataclass
+class Evidence(Posterior):
+    """``Posterior`` plus the log marginal likelihood from bridge sampling.
+
     ``half_split`` is the |difference| between the bridge estimates from the
-    two halves of the draws swapped; ``ess`` is the effective number of draws
-    of each sampled coordinate.
+    two halves of the draws swapped.
     """
 
     log_ml: float
     half_split: float
-    ess: np.ndarray
-    draws: np.ndarray
-    n_walkers: int
 
 
 def _ensemble_mcmc(log_post, init, n_steps, rng, reset_at=()):
@@ -580,25 +591,38 @@ def _sample(model, rng, n_walkers, n_steps):
     return chain, lps, W
 
 
-def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
-    """Posterior draws of the sampled parameters, without the marginal likelihood.
+def sample_posterior(
+    model, n_walkers: int | None = None, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+) -> Posterior:
+    """Posterior draws without the marginal likelihood; the first half of the steps is warm-up.
 
-    The same sampler as ``integrate_bridge``; the first half of the steps is
-    warm-up. Used where only posterior summaries are needed.
+    The same sampler and random numbers as ``integrate_bridge``, so the same
+    seed gives the same draws.
     """
-    return posterior_sample(model, n_steps, seed)[0]
+    return _posterior(model, np.random.default_rng(seed), n_walkers, n_steps)
+
+
+def _posterior(model, rng, n_walkers, n_steps) -> Posterior:
+    d = model.dim
+    if d == 0:
+        return Posterior(np.zeros((1, 0)), model.log_post(np.zeros((1, 0))), np.zeros(0), 1)
+    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
+    keep = chain[n_steps // 2 :]
+    ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
+    return Posterior(keep.reshape(-1, d), lps[n_steps // 2 :].reshape(-1), ess, W)
+
+
+def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
+    """Draws of ``sample_posterior``."""
+    return sample_posterior(model, n_steps=n_steps, seed=seed).draws
 
 
 def posterior_sample(
     model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``posterior_draws`` plus the effective number of draws of each sampled coordinate."""
-    if model.dim == 0:
-        return np.zeros((1, 0)), np.zeros(0)
-    chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
-    keep = chain[n_steps // 2 :]
-    ess = np.array([ess_1d(keep[..., j]) for j in range(model.dim)])
-    return keep.reshape(-1, model.dim), ess
+    """Draws and effective number of draws of each sampled coordinate of ``sample_posterior``."""
+    post = sample_posterior(model, n_steps=n_steps, seed=seed)
+    return post.draws, post.ess
 
 
 def integrate_bridge(
@@ -616,21 +640,15 @@ def integrate_bridge(
     Meng-Wong estimate, and the halves are swapped and averaged.
     """
     d = model.dim
-    if d == 0:
-        val = float(model.log_post(np.zeros((1, 0)))[0])
-        return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
     rng = np.random.default_rng(seed)
-    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
-    start = n_steps // 2  # first half is warm-up
-    keep = chain[start:]
-    ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
-    draws = keep.reshape(-1, d)
+    post = _posterior(model, rng, n_walkers, n_steps)
+    if d == 0:
+        return Evidence(**vars(post), log_ml=float(post.log_post[0]), half_split=0.0)
+    draws, ess = post.draws, post.ess
     # split by time (first/second half of retained steps) so halves are nearly independent
-    T = keep.shape[0]
-    A = keep[: T // 2].reshape(-1, d)
-    lpA = lps[start : start + T // 2].reshape(-1)
-    B = keep[T // 2 :].reshape(-1, d)
-    lpB = lps[start + T // 2 :].reshape(-1)
+    half = (len(draws) // post.n_walkers) // 2 * post.n_walkers
+    A, lpA = draws[:half], post.log_post[:half]
+    B, lpB = draws[half:], post.log_post[half:]
 
     def one(fit, use, lp_use):
         mu = fit.mean(0)
@@ -651,7 +669,8 @@ def integrate_bridge(
 
     est1 = one(A, B, lpB)
     est2 = one(B, A, lpA)
-    return Evidence(float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, draws, W)
+    log_ml, half_split = float(0.5 * (est1 + est2)), float(abs(est1 - est2))
+    return Evidence(**vars(post), log_ml=log_ml, half_split=half_split)
 
 
 def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:
@@ -695,25 +714,6 @@ def nested_log_bf_halves(
 
 # ---------------------------------------------------------------------------
 # Posterior summaries (equal-weight draws)
-
-
-def consistency(model: Model, draws: np.ndarray, k: int) -> np.ndarray:
-    """Draws of C_k: share of a person's pattern energy that is shared (noise metric).
-
-    C = E[beta' Sigma^-1 beta] / (E[beta' Sigma^-1 beta] + p h_k), with beta the
-    population pattern of slope k and h_k the variance of subject deviations.
-    When neither a shared nor an individual pattern is present, C reflects its
-    prior and the interval covers most of 0-1.
-    """
-    mom = model.solve(draws, moments=True)
-    pa = list(model.a).index(k)
-    hk = np.exp(draws[:, model.names.index(f"h{k}")])
-    mu = mom["mu_pop"][:, pa, :]
-    v = mom["var_pop"][:, pa, pa]
-    n, p = model.stats.n_eff, model.p
-    Qinv_mu = np.linalg.solve(mom["quad"], mu[..., None])[..., 0]
-    energy = n * np.einsum("np,np->n", mu, Qinv_mu) + v * p  # E[beta' Sigma^-1 beta]
-    return energy / (energy + hk * p)
 
 
 def _pattern_draws(model: Model, draws: np.ndarray, rng) -> tuple[np.ndarray, np.ndarray]:
@@ -773,6 +773,60 @@ def within_similarity(
     inner = inner + model.p * H * R
     sim = inner[:, 0, 1] / np.sqrt(inner[:, 0, 0] * inner[:, 1, 1])
     return sim, R[:, 0, 1]
+
+
+def variance_explained(
+    model: Model, draws: np.ndarray, code_cov: np.ndarray, rng
+) -> dict[str, np.ndarray]:
+    """Draws of R² (noise metric) of the population and individual slope patterns.
+
+    Per hyperparameter draw, one draw of Sigma^-1 ~ Wishart(Q^-1, n_eff) and of the
+    population rows given it; Gram matrices are inner products in the metric
+    Sigma^-1, so the residual variance of a person is p. Subject deviations enter
+    through their expectation over persons, E[d_i' Sigma^-1 d_j] = p H_ij (as in
+    ``within_similarity``). With ``code_cov`` (S, m, m) = A_s / n_s, subject s's
+    explained variance of a set of columns is sum_ij G_ij C_s,ij, and component k
+    alone explains G_kk / (C_s^-1)_kk: the drop in explained variance when k is
+    removed and the other columns take over what they can (exact in least
+    squares). The denominator is everything the person's pattern explains, slopes
+    and condition columns, plus p. Values are averaged over subjects.
+
+    Returns {"population": (n, K + 1), "individual": (n, K + 1)}, columns total R²
+    of the slopes then the unique R² of each slope. Without subject terms both
+    levels are the same.
+    """
+    K, p, m = model.stats.K, model.p, model.m
+    n_eff = model.stats.n_eff
+    mom = model.solve(draws, moments=True)
+    n = len(draws)
+    # Bartlett: Sigma^-1 = M M', M = chol(Q^-1) T. Then u = beta M has
+    # u u' = beta Sigma^-1 beta', and the row noise of beta becomes white.
+    Lq = np.linalg.cholesky(np.linalg.inv(mom["quad"]))
+    T = np.tril(rng.normal(size=(n, p, p)), -1)
+    T[:, np.arange(p), np.arange(p)] = np.sqrt(rng.chisquare(n_eff - np.arange(p), size=(n, p)))
+    M = Lq @ T
+    Lv = np.linalg.cholesky(mom["var_pop"])
+    u = mom["mu_pop"] @ M + Lv @ rng.normal(size=mom["mu_pop"].shape)
+    G = np.zeros((n, m, m))
+    G[:, model.a[:, None], model.a[None]] = u @ u.transpose(0, 2, 1)
+    Gi = G.copy()
+    if len(model.b):
+        sd = np.sqrt(np.exp(draws[:, model.bh]))
+        R = np.broadcast_to(np.eye(len(model.b)), (n, len(model.b), len(model.b))).copy()
+        if len(model.cs_idx):
+            ws = model.corr_chol(draws)
+            ms = model.n_sub_slope
+            R[:, :ms, :ms] = ws @ ws.transpose(0, 2, 1)
+        Gi[:, model.b[:, None], model.b[None]] += p * sd[:, :, None] * sd[:, None, :] * R
+    C = np.asarray(code_cov)
+    c_alone = 1 / np.diagonal(np.linalg.inv(C), axis1=1, axis2=2)[:, :K]  # (S, K)
+    total = np.einsum("nij,sij->ns", Gi, C) + p
+    out = {}
+    for level, Gl in (("population", G), ("individual", Gi)):
+        slopes = np.einsum("nij,sij->ns", Gl[:, :K, :K], C[:, :K, :K])
+        alone = np.diagonal(Gl, axis1=1, axis2=2)[:, None, :K] * c_alone[None]
+        out[level] = np.column_stack([(slopes / total).mean(1), (alone / total[..., None]).mean(1)])
+    return out
 
 
 # ---------------------------------------------------------------------------
