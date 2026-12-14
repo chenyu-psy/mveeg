@@ -47,11 +47,11 @@ RESULT_COLUMNS = {
     "similarity_population": ("time", "component_a", "component_b", "measure", "mean", "lo", "hi"),
     "bayes_factors_population": ("time", "test", "component", "component_b", "log_bf"),
     "noise_scales_subjects": ("subject_index", "time", "scale"),
-    "diagnostics_population": ("time", "parameter", "effective_draws", "half_split"),
+    "diagnostics_population": ("time", "parameter", "effective_draws"),
     # Subject file
     "sizes_subjects": ("subject_index", "time", "predictor", "class", "mean", "lo", "hi"),
     "bayes_factors_subjects": ("subject_index", "time", "test", "component", "log_bf"),
-    "diagnostics_subjects": ("subject_index", "time", "parameter", "effective_draws", "half_split"),
+    "diagnostics_subjects": ("subject_index", "time", "parameter", "effective_draws"),
     "design_diagnostics": (
         "subject_index",
         "diagnostic",

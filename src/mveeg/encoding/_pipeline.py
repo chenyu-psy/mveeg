@@ -460,7 +460,7 @@ class EncodingPipeline(ModelPipeline):
         the subject deviations (``log_bf`` > 0 favors an effect); ``>`` and
         ``<`` give the posterior probability and the log ratio of the
         probabilities of the hypothesis and its opposite. ``effective_draws``
-        and ``half_split`` check the sampler, as in the slopes diagnostics;
+        and ``half_split`` check the sampler;
         ``iterations`` is the number of sampler iterations per fit, the first
         half warm-up.
         Prior classes are

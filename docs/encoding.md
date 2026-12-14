@@ -642,7 +642,7 @@ Hierarchical file (`estimate_hierarchical_slopes()`):
 | `similarity_population` | time, component_a, component_b, measure, mean, lo, hi |
 | `bayes_factors_population` | time, test, component, component_b, log_bf |
 | `noise_scales_subjects` | subject_index, time, scale |
-| `diagnostics_population` | time, parameter, effective_draws, half_split |
+| `diagnostics_population` | time, parameter, effective_draws |
 
 Subject file (`estimate_subject_slopes()`):
 
@@ -651,7 +651,7 @@ Subject file (`estimate_subject_slopes()`):
 | `patterns_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
 | `sizes_subjects` | subject_index, time, predictor, class, mean, lo, hi |
 | `bayes_factors_subjects` | subject_index, time, test, component, log_bf |
-| `diagnostics_subjects` | subject_index, time, parameter, effective_draws, half_split |
+| `diagnostics_subjects` | subject_index, time, parameter, effective_draws |
 | `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
 
 Expression file (`estimate_expression()`):
@@ -695,11 +695,8 @@ Details:
   `random_correlation` and `population_correlation`.
 - **Diagnostics.** One row per sampled parameter, named `class[predictor]`
   (for example `population[color]`, `random_correlation[color,number]`).
-  `effective_draws` is the effective number of posterior draws;
-  `half_split` is the absolute difference between the full model's bridge
-  estimates from the two halves of the draws (log units), the same for every
-  parameter of a fit. If `effective_draws` is low, rerun with a larger
-  `iterations`.
+  `effective_draws` is the effective number of posterior draws. If it is
+  low, rerun with a larger `iterations`.
 - **Design diagnostics.** Rank and condition number of the intercept plus
   components, trial counts of interaction cells (warning below 20), and the
   condition-level condition number with a condition term.

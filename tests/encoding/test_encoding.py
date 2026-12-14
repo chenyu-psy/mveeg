@@ -14,6 +14,7 @@ import pytest
 
 import mveeg.encoding._hypotheses as encoding_hypotheses
 import mveeg.encoding._pipeline as encoding_pipeline
+import mveeg.encoding._slopes as encoding_slopes
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
 from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, lognormal
@@ -286,6 +287,54 @@ def test_individual_bf_from_draws_uses_the_fit_without_the_population_pattern():
     for comp in ("a", "b", "c"):
         assert draws[comp] == pytest.approx(bridge[comp], abs=0.3)
     assert 2 < bridge["b"] < 10  # a moderate BF, where errors can change a conclusion
+
+
+def test_full_model_bridge_runs_only_for_bridge_bfs(monkeypatch):
+    rng = np.random.default_rng(4)
+    S, n, p = 3, 150, 6
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 2))
+        y = x @ (0.2 * rng.normal(size=(2, p))) + rng.normal(size=(n, p))
+        x, y = x - x.mean(0), y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    calls = []
+    bridge = encoding_slopes.integrate_bridge
+
+    def record(model, **kwargs):
+        calls.append(model.dim)
+        return bridge(model, **kwargs)
+
+    monkeypatch.setattr(encoding_slopes, "integrate_bridge", record)
+
+    def fit(tests, method):
+        settings = FitSettings(
+            level="hierarchical",
+            components=("a", "b"),
+            random=("a", "b"),
+            correlated=False,
+            condition=None,
+            priors={"population": lognormal(), "random": lognormal()},
+            bf_tests=tests,
+            bf_method=method,
+            n_steps=200,
+        )
+        calls.clear()
+        rows = fit_bin(*data, settings=settings, scale=np.ones(2), seed=1)
+        return list(calls), rows
+
+    for tests, method in [((), "bridge"), (("population",), "draws")]:
+        used, rows = fit(tests, method)
+        assert used == []
+        assert set(rows["diagnostics"][0]) == {"parameter", "effective_draws"}
+    used, bridge_rows = fit(("population",), "bridge")
+    assert len(used) == 3  # full model and one reduced model per component
+    _, draws_rows = fit((), "draws")
+    # Same draws with or without the bridge step, so the summaries match.
+    assert bridge_rows["sizes"] == draws_rows["sizes"]
 
 
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():

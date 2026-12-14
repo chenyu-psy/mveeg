@@ -20,8 +20,8 @@ from mveeg.encoding._engine import (
     permuted_spec,
     permuted_stats,
     posterior_draws,
-    posterior_draws_log_post,
     residual_basis,
+    sample_posterior,
     within_similarity,
 )
 from mveeg.encoding._engine import pattern_similarity as population_similarity
@@ -424,6 +424,8 @@ def test_saved_log_posterior_equals_recomputation():
     model = Model(st, spec)
     ev = integrate_bridge(model, n_steps=200, seed=1)
     np.testing.assert_array_equal(ev.log_post, model.log_post(ev.draws))
-    draws, log_post = posterior_draws_log_post(model, n_steps=200, seed=2)
-    np.testing.assert_array_equal(log_post, model.log_post(draws))
-    np.testing.assert_array_equal(draws, posterior_draws(model, n_steps=200, seed=2))
+    post = sample_posterior(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(post.log_post, model.log_post(post.draws))
+    # Sampling without the bridge step gives the same draws as integrate_bridge.
+    np.testing.assert_array_equal(post.draws, ev.draws)
+    np.testing.assert_array_equal(post.ess, ev.ess)

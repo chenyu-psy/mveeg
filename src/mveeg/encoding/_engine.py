@@ -421,23 +421,32 @@ def _vine_partials(w: np.ndarray) -> np.ndarray:
 
 
 @dataclass
-class Evidence:
-    """Result of one integration: log marginal likelihood and posterior draws.
+class Posterior:
+    """Retained posterior draws of one sampler run.
 
     ``draws`` holds the retained chain in step-major order, so
     ``draws.reshape(n_kept_steps, n_walkers, dim)`` recovers the chain.
     ``log_post`` is each draw's unnormalized log posterior, as the sampler
-    computed it. ``half_split`` is the |difference| between the bridge
-    estimates from the two halves of the draws swapped; ``ess`` is the
-    effective number of draws of each sampled coordinate.
+    computed it; ``ess`` is the effective number of draws of each sampled
+    coordinate.
+    """
+
+    draws: np.ndarray
+    log_post: np.ndarray
+    ess: np.ndarray
+    n_walkers: int
+
+
+@dataclass
+class Evidence(Posterior):
+    """``Posterior`` plus the log marginal likelihood from bridge sampling.
+
+    ``half_split`` is the |difference| between the bridge estimates from the
+    two halves of the draws swapped.
     """
 
     log_ml: float
     half_split: float
-    ess: np.ndarray
-    draws: np.ndarray
-    log_post: np.ndarray
-    n_walkers: int
 
 
 def _ensemble_mcmc(log_post, init, n_steps, rng, reset_at=()):
@@ -582,35 +591,38 @@ def _sample(model, rng, n_walkers, n_steps):
     return chain, lps, W
 
 
-def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
-    """Posterior draws of the sampled parameters, without the marginal likelihood.
+def sample_posterior(
+    model, n_walkers: int | None = None, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+) -> Posterior:
+    """Posterior draws without the marginal likelihood; the first half of the steps is warm-up.
 
-    The same sampler as ``integrate_bridge``; the first half of the steps is
-    warm-up. Used where only posterior summaries are needed.
+    The same sampler and random numbers as ``integrate_bridge``, so the same
+    seed gives the same draws.
     """
-    return posterior_sample(model, n_steps, seed)[0]
+    return _posterior(model, np.random.default_rng(seed), n_walkers, n_steps)
 
 
-def posterior_draws_log_post(
-    model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
-) -> tuple[np.ndarray, np.ndarray]:
-    """``posterior_draws`` plus each draw's log posterior, as the sampler computed it."""
-    if model.dim == 0:
-        return np.zeros((1, 0)), model.log_post(np.zeros((1, 0)))
-    chain, lps, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
-    return chain[n_steps // 2 :].reshape(-1, model.dim), lps[n_steps // 2 :].reshape(-1)
+def _posterior(model, rng, n_walkers, n_steps) -> Posterior:
+    d = model.dim
+    if d == 0:
+        return Posterior(np.zeros((1, 0)), model.log_post(np.zeros((1, 0))), np.zeros(0), 1)
+    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
+    keep = chain[n_steps // 2 :]
+    ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
+    return Posterior(keep.reshape(-1, d), lps[n_steps // 2 :].reshape(-1), ess, W)
+
+
+def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
+    """Draws of ``sample_posterior``."""
+    return sample_posterior(model, n_steps=n_steps, seed=seed).draws
 
 
 def posterior_sample(
     model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``posterior_draws`` plus the effective number of draws of each sampled coordinate."""
-    if model.dim == 0:
-        return np.zeros((1, 0)), np.zeros(0)
-    chain, _, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
-    keep = chain[n_steps // 2 :]
-    ess = np.array([ess_1d(keep[..., j]) for j in range(model.dim)])
-    return keep.reshape(-1, model.dim), ess
+    """Draws and effective number of draws of each sampled coordinate of ``sample_posterior``."""
+    post = sample_posterior(model, n_steps=n_steps, seed=seed)
+    return post.draws, post.ess
 
 
 def integrate_bridge(
@@ -628,21 +640,15 @@ def integrate_bridge(
     Meng-Wong estimate, and the halves are swapped and averaged.
     """
     d = model.dim
-    if d == 0:
-        lp = model.log_post(np.zeros((1, 0)))
-        return Evidence(float(lp[0]), 0.0, np.zeros(0), np.zeros((1, 0)), lp, 1)
     rng = np.random.default_rng(seed)
-    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
-    start = n_steps // 2  # first half is warm-up
-    keep = chain[start:]
-    ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
-    draws = keep.reshape(-1, d)
+    post = _posterior(model, rng, n_walkers, n_steps)
+    if d == 0:
+        return Evidence(**vars(post), log_ml=float(post.log_post[0]), half_split=0.0)
+    draws, ess = post.draws, post.ess
     # split by time (first/second half of retained steps) so halves are nearly independent
-    T = keep.shape[0]
-    A = keep[: T // 2].reshape(-1, d)
-    lpA = lps[start : start + T // 2].reshape(-1)
-    B = keep[T // 2 :].reshape(-1, d)
-    lpB = lps[start + T // 2 :].reshape(-1)
+    half = (len(draws) // post.n_walkers) // 2 * post.n_walkers
+    A, lpA = draws[:half], post.log_post[:half]
+    B, lpB = draws[half:], post.log_post[half:]
 
     def one(fit, use, lp_use):
         mu = fit.mean(0)
@@ -663,8 +669,8 @@ def integrate_bridge(
 
     est1 = one(A, B, lpB)
     est2 = one(B, A, lpA)
-    log_post = lps[start:].reshape(-1)
-    return Evidence(float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, draws, log_post, W)
+    log_ml, half_split = float(0.5 * (est1 + est2)), float(abs(est1 - est2))
+    return Evidence(**vars(post), log_ml=log_ml, half_split=half_split)
 
 
 def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:
