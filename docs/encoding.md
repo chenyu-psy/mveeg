@@ -15,7 +15,7 @@ Two analyses share one model and one formula grammar:
   per-participant estimates and analyses, for example to screen
   participants.
 
-Pattern expression builds on the subject model:
+Pattern expression uses the subject formula, without its priors:
 
 - `estimate_expression()` scores every trial on its subject's patterns,
   cross-validated, to show how strongly each condition expresses a pattern.
@@ -424,8 +424,9 @@ The two files use the same table names for the same content
 ## Pattern expression
 
 Expression shows how strongly each trial, and so each condition, carries a
-component's pattern. Patterns come from the subject model and are always
-cross-validated, so a trial is never scored by a model that saw it.
+component's pattern. Patterns are each subject's least-squares patterns for
+the formula and are always cross-validated, so a trial is never scored by a
+model that saw it.
 
 ```python
 pipeline.setup_cv(folds=5, seed=None, expression_only={})
