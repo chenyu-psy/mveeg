@@ -29,6 +29,7 @@ from ._engine import (
     permuted_stats,
     pooled_noise_sd,
     posterior_draws,
+    posterior_draws_log_post,
     residual_basis,
 )
 from ._engine import consistency as consistency_draws
@@ -151,11 +152,12 @@ def fit_bin(
     full = Model(stats, spec)
     evidence = integrate_bridge(full, n_steps=settings.n_steps, seed=seed)
     draws = evidence.draws
-    bf_draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
+    bf_step = max(1, len(draws) // _BF_DRAWS)
+    bf_draws, bf_log_post = draws[::bf_step], evidence.log_post[::bf_step]
     summary_draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
 
     rows: dict[str, list[dict[str, object]]] = {}
-    rows["bayes_factors"] = _bayes_factors(full, evidence, bf_draws, settings, seed)
+    rows["bayes_factors"] = _bayes_factors(full, evidence, bf_draws, bf_log_post, settings, seed)
     rows["sizes"] = _sizes(full, draws, settings, noise)
     rows["diagnostics"] = _diagnostics(full, evidence, settings)
     patterns = _patterns(full, summary_draws, settings, scale, sigma, seed)
@@ -230,11 +232,14 @@ def _without(spec: ModelSpec, k: int, *, pop: bool = False, sub: bool = False) -
     )
 
 
-def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: int) -> list[dict]:
+def _bayes_factors(
+    full: Model, evidence, draws, log_post, settings: FitSettings, seed: int
+) -> list[dict]:
     """Requested BFs (natural log) for every component, from draws or bridge sampling.
 
-    With draws, every BF comes from the full model's draws except ``individual``,
-    which comes from the draws of one extra fit per component (M01, all retained draws).
+    With draws, every BF comes from the full model's draws (``log_post`` is their
+    log posterior from the sampler) except ``individual``, which comes from the
+    draws of one extra fit per component (M01, all retained draws).
     """
 
     tests = settings.bf_tests
@@ -244,7 +249,7 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
     K = len(comps)
     stats, spec = full.stats, full.spec
     rows = []
-    lq1 = full.log_post(draws) if settings.bf_method == "draws" else None
+    lq1 = log_post if settings.bf_method == "draws" else None
     cache: dict[str, float] = {}
 
     def log_ml_ratio(key: str, model) -> float:
@@ -274,8 +279,10 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
                 # From the draws of M01, not of the full model: then only the subject term
                 # is dropped. When the population term is strong, both M01 and M00 lie far
                 # from the full posterior, and their two draws estimates were unreliable.
-                draws01 = posterior_draws(m01, settings.n_steps, bin_seed(seed, f"pop{k}"))
-                log_bf = -nested_log_bf(m01, draws01, m00)
+                draws01, lq01 = posterior_draws_log_post(
+                    m01, settings.n_steps, bin_seed(seed, f"pop{k}")
+                )
+                log_bf = -nested_log_bf(m01, draws01, m00, lq01)
             else:
                 log_bf = log_ml_ratio(f"pop{k}", m01) - log_ml_ratio(f"both{k}", m00)
             rows.append(_bf_row("individual", comp, None, log_bf))

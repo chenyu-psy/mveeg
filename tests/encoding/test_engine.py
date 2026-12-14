@@ -20,6 +20,7 @@ from mveeg.encoding._engine import (
     permuted_spec,
     permuted_stats,
     posterior_draws,
+    posterior_draws_log_post,
     residual_basis,
     within_similarity,
 )
@@ -414,3 +415,15 @@ def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
     assert basis.shape == (5, 2)
     np.testing.assert_allclose(np.column_stack([np.ones(5), codes]).T @ basis, 0, atol=1e-12)
     np.testing.assert_allclose(basis.T @ basis / 5, np.eye(2), atol=1e-12)
+
+
+def test_saved_log_posterior_equals_recomputation():
+    # BFs from draws reuse the sampler's log posterior instead of evaluating it again.
+    st = _two_codes(1, S=3, d=0.5, c=0.0, rho=0.3)
+    spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=True)
+    model = Model(st, spec)
+    ev = integrate_bridge(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(ev.log_post, model.log_post(ev.draws))
+    draws, log_post = posterior_draws_log_post(model, n_steps=200, seed=2)
+    np.testing.assert_array_equal(log_post, model.log_post(draws))
+    np.testing.assert_array_equal(draws, posterior_draws(model, n_steps=200, seed=2))

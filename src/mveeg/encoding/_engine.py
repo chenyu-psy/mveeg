@@ -426,15 +426,17 @@ class Evidence:
 
     ``draws`` holds the retained chain in step-major order, so
     ``draws.reshape(n_kept_steps, n_walkers, dim)`` recovers the chain.
-    ``half_split`` is the |difference| between the bridge estimates from the
-    two halves of the draws swapped; ``ess`` is the effective number of draws
-    of each sampled coordinate.
+    ``log_post`` is each draw's unnormalized log posterior, as the sampler
+    computed it. ``half_split`` is the |difference| between the bridge
+    estimates from the two halves of the draws swapped; ``ess`` is the
+    effective number of draws of each sampled coordinate.
     """
 
     log_ml: float
     half_split: float
     ess: np.ndarray
     draws: np.ndarray
+    log_post: np.ndarray
     n_walkers: int
 
 
@@ -589,6 +591,16 @@ def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> 
     return posterior_sample(model, n_steps, seed)[0]
 
 
+def posterior_draws_log_post(
+    model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
+    """``posterior_draws`` plus each draw's log posterior, as the sampler computed it."""
+    if model.dim == 0:
+        return np.zeros((1, 0)), model.log_post(np.zeros((1, 0)))
+    chain, lps, _ = _sample(model, np.random.default_rng(seed), None, n_steps)
+    return chain[n_steps // 2 :].reshape(-1, model.dim), lps[n_steps // 2 :].reshape(-1)
+
+
 def posterior_sample(
     model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -617,8 +629,8 @@ def integrate_bridge(
     """
     d = model.dim
     if d == 0:
-        val = float(model.log_post(np.zeros((1, 0)))[0])
-        return Evidence(val, 0.0, np.zeros(0), np.zeros((1, 0)), 1)
+        lp = model.log_post(np.zeros((1, 0)))
+        return Evidence(float(lp[0]), 0.0, np.zeros(0), np.zeros((1, 0)), lp, 1)
     rng = np.random.default_rng(seed)
     chain, lps, W = _sample(model, rng, n_walkers, n_steps)
     start = n_steps // 2  # first half is warm-up
@@ -651,7 +663,8 @@ def integrate_bridge(
 
     est1 = one(A, B, lpB)
     est2 = one(B, A, lpA)
-    return Evidence(float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, draws, W)
+    log_post = lps[start:].reshape(-1)
+    return Evidence(float(0.5 * (est1 + est2)), float(abs(est1 - est2)), ess, draws, log_post, W)
 
 
 def nested_log_bf(full: Model, draws: np.ndarray, reduced, lq1: np.ndarray | None = None) -> float:
