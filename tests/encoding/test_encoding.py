@@ -743,7 +743,6 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         "patterns_subjects",
         "deviations_subjects",
         "sizes_population",
-        "consistency_population",
         "r2_population",
         "similarity_population",
         "bayes_factors_population",
@@ -838,7 +837,7 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
         formula="a + b", bf_tests=["population"], bf_method="bridge", file=file, progress=False
     )
     tables = _tables(file)
-    assert "deviations_subjects" not in tables and "consistency_population" not in tables
+    assert "deviations_subjects" not in tables
     file = tmp_path / "independent.duckdb"
     pipeline.estimate_hierarchical_slopes(
         formula="a + b + (a || subject)", bf_tests=["random"], file=file, progress=False
@@ -849,9 +848,6 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
         ).fetchall() == [("population",)]
         assert connection.execute(
             "SELECT DISTINCT component FROM bayes_factors_population"
-        ).fetchall() == [("a",)]
-        assert connection.execute(
-            "SELECT DISTINCT component FROM consistency_population"
         ).fetchall() == [("a",)]
 
 

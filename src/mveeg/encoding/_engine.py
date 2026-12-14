@@ -697,25 +697,6 @@ def nested_log_bf_halves(
 # Posterior summaries (equal-weight draws)
 
 
-def consistency(model: Model, draws: np.ndarray, k: int) -> np.ndarray:
-    """Draws of C_k: share of a person's pattern energy that is shared (noise metric).
-
-    C = E[beta' Sigma^-1 beta] / (E[beta' Sigma^-1 beta] + p h_k), with beta the
-    population pattern of slope k and h_k the variance of subject deviations.
-    When neither a shared nor an individual pattern is present, C reflects its
-    prior and the interval covers most of 0-1.
-    """
-    mom = model.solve(draws, moments=True)
-    pa = list(model.a).index(k)
-    hk = np.exp(draws[:, model.names.index(f"h{k}")])
-    mu = mom["mu_pop"][:, pa, :]
-    v = mom["var_pop"][:, pa, pa]
-    n, p = model.stats.n_eff, model.p
-    Qinv_mu = np.linalg.solve(mom["quad"], mu[..., None])[..., 0]
-    energy = n * np.einsum("np,np->n", mu, Qinv_mu) + v * p  # E[beta' Sigma^-1 beta]
-    return energy / (energy + hk * p)
-
-
 def _pattern_draws(model: Model, draws: np.ndarray, rng) -> tuple[np.ndarray, np.ndarray]:
     """One draw of the whitened population slope patterns per hyperparameter draw.
 

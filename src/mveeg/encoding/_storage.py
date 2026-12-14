@@ -43,7 +43,6 @@ RESULT_COLUMNS = {
     "patterns_population": _PATTERN,
     "deviations_subjects": ("subject_index", *_PATTERN),
     "sizes_population": ("time", "predictor", "class", "mean", "lo", "hi"),
-    "consistency_population": ("time", "component", "mean", "lo", "hi"),
     "r2_population": ("time", "level", "measure", "component", "mean", "lo", "hi"),
     "similarity_population": ("time", "component_a", "component_b", "measure", "mean", "lo", "hi"),
     "bayes_factors_population": ("time", "test", "component", "component_b", "log_bf"),

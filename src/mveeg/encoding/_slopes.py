@@ -32,7 +32,6 @@ from ._engine import (
     residual_basis,
     variance_explained,
 )
-from ._engine import consistency as consistency_draws
 from ._engine import within_similarity as within_draws
 from ._priors import LKJ, Constant, LogNormal
 
@@ -163,7 +162,6 @@ def fit_bin(
     rows.update(patterns)
     rows["r2"] = _r2(full, summary_draws, settings, A / np.asarray(n)[:, None, None], seed)
     if settings.level == "hierarchical":
-        rows["consistency"] = _consistency(full, summary_draws, settings)
         rows["similarity"] = _similarity(full, summary_draws, settings, seed)
         rows["noise_scales"] = [{"subject": s, "scale": float(v)} for s, v in enumerate(sigma)]
     return rows
@@ -552,14 +550,6 @@ def _r2(full: Model, draws, settings: FitSettings, code_cov, seed: int) -> list[
         for j, (measure, comp) in enumerate(names):
             row = {"measure": measure, "component": comp, **_interval_row(values[:, j])}
             rows.append({"level": level, **row} if settings.level == "hierarchical" else row)
-    return rows
-
-
-def _consistency(full: Model, draws, settings: FitSettings) -> list[dict]:
-    rows = []
-    for k, comp in enumerate(settings.components):
-        if comp in settings.random:
-            rows.append({"component": comp, **_interval_row(consistency_draws(full, draws, k))})
     return rows
 
 

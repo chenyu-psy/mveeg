@@ -771,7 +771,6 @@ def _hierarchical_tables(rows, times, subjects, channels: pd.DataFrame) -> dict[
         "patterns_subjects": "patterns_subjects",
         "deviations_subjects": "deviations_subjects",
         "sizes_population": "sizes",
-        "consistency_population": "consistency",
         "r2_population": "r2",
         "similarity_population": "similarity",
         "bayes_factors_population": "bayes_factors",

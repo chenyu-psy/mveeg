@@ -194,7 +194,7 @@ When to include it:
   describe, for example in a factorial design whose codes do not cover every
   condition difference. Without it, those differences inflate the noise
   estimate. The noise estimate sets the µV scale of the prior and the metric
-  of consistency and similarity, so the term can change those results too.
+  of R² and similarity, so the term can change those results too.
 - **Leave it out** when leftover condition differences are not of interest
   and are expected to be negligible.
 - **Write the same condition term in every formula you compare**, so the
@@ -290,7 +290,7 @@ keeps all its terms.
 deviations and need a subject term. `random_correlation` tests one pair at a
 time with the other correlations free, and needs `|` with at least two
 components in the subject term. It tests the deviation correlation (see
-[Consistency and similarity](#consistency-and-similarity-hierarchical)), not
+[Similarity](#similarity-hierarchical)), not
 within-person similarity, which has no BF.
 
 `population_correlation` also tests one pair at a time with the other
@@ -353,15 +353,7 @@ and both cases below give a warning (the second whatever BFs are requested):
   for this. The cutoff comes from a check on simulated and real EEG data, not
   from a rule.
 
-## Consistency and similarity (hierarchical)
-
-**Consistency** (`consistency_population`, components with subject
-deviations) is the share of a person's pattern energy that the population
-pattern explains, in the noise metric: 1 means everyone shows the population
-pattern, 0 means patterns are individual. It is reported with a 95% interval
-for every component and bin, without a cut-off; when neither a shared nor an
-individual pattern is present the interval covers most of 0-1 and is
-uninformative.
+## Similarity (hierarchical)
 
 **Similarity** (`similarity_population`) compares two components'
 topographies by their cosine in the noise metric. It describes overlap and
@@ -370,8 +362,7 @@ sign at the scalp, not whether two codes share a process:
 - `population`: similarity of the two population patterns. Read it as overlap
   (interval away from 0; negative means the same electrodes with opposite
   sign), not identity: values are pulled toward 0 by uncertainty, so a value
-  below 1 does not rule out a shared component. Lower consistency also pulls
-  similarity toward 0. When codes are correlated, the posterior-mean patterns
+  below 1 does not rule out a shared component. When codes are correlated, the posterior-mean patterns
   in `patterns_population` blend the components, so read overlap from this
   measure rather than by comparing those patterns.
 - `within_person` (`|` only): expected similarity of the two patterns within
@@ -418,7 +409,10 @@ The hierarchical file has two levels (`r2_population`, column `level`):
 `population` is the share of a person's EEG variance that the population
 pattern explains, and `individual` the share that a person's own pattern
 (population plus deviation) explains, averaged over persons with the
-estimated deviation variance; it matches the `individual` size. The subject
+estimated deviation variance; it matches the `individual` size. A
+component's `population` unique R² divided by its `individual` unique R² is
+the share of a person's pattern that is shared: 1 means everyone shows the
+population pattern, 0 means patterns are individual. The subject
 file has each subject's own value (`r2_subjects`). A condition term
 `(1 | condition)` is not counted in R²; its variance stays in the
 denominator, as it would in the noise without the term.
@@ -443,7 +437,7 @@ to screen participants (partial pooling in the hierarchical fit can hide a
 participant who lacks the shared pattern), for individual-level analyses, and
 for per-participant BFs. Its limits:
 
-- no population patterns, population BFs, consistency or similarity;
+- no population patterns, population BFs or similarity;
 - weak patterns are shrunk toward 0 by each subject's prior, so an average of
   subject patterns understates the population pattern;
 - with correlated codes, the posterior-mean patterns are blended (each is
@@ -670,7 +664,6 @@ Hierarchical file (`estimate_hierarchical_slopes()`):
 | `patterns_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
 | `deviations_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
 | `sizes_population` | time, predictor, class, mean, lo, hi |
-| `consistency_population` | time, component, mean, lo, hi |
 | `r2_population` | time, level, measure, component, mean, lo, hi |
 | `similarity_population` | time, component_a, component_b, measure, mean, lo, hi |
 | `bayes_factors_population` | time, test, component, component_b, log_bf |
