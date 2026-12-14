@@ -24,12 +24,12 @@ from ._storage import SUBJECT_TABLES, initialize_store, read_analysis, result_pa
 
 
 class DecodingPipeline(ModelPipeline):
-    """Lazy decoding analysis bound to one manifest-backed EEG dataset."""
+    """Lazy decoding analysis bound to one or more manifest-backed EEG datasets."""
 
     _name = "Decoding"
 
-    def __init__(self, dataset: str | Path):
-        """Validate a dataset root without loading any subject signal data."""
+    def __init__(self, dataset: str | Path | Sequence[str | Path]):
+        """Validate dataset roots without loading any subject signal data."""
 
         super().__init__(dataset)
         self._classifier = {
@@ -177,8 +177,12 @@ class DecodingPipeline(ModelPipeline):
         return None
 
 
-def init_pipeline(dataset: str | Path) -> DecodingPipeline:
-    """Initialize decoding for one standard mveeg dataset root."""
+def init_pipeline(dataset: str | Path | Sequence[str | Path]) -> DecodingPipeline:
+    """Initialize decoding for one mveeg dataset root or a list of them.
+
+    A list is analyzed as one cohort. Its datasets must share task, stage and
+    trial columns, and subject indices must be unique across them.
+    """
 
     return DecodingPipeline(dataset)
 
@@ -260,7 +264,7 @@ def _prepare_subject(
     store_metadata: list[str] | None,
 ) -> dict[str, object]:
     epochs, metadata = load_subject_epochs_and_metadata(
-        pipeline.dataset,
+        pipeline._subject_dataset(subject),
         subject,
         preload=True,
     )

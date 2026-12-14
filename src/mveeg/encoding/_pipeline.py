@@ -61,12 +61,12 @@ from ._storage import (
 
 
 class EncodingPipeline(ModelPipeline):
-    """Lazy encoding analysis bound to one manifest-backed EEG dataset."""
+    """Lazy encoding analysis bound to one or more manifest-backed EEG datasets."""
 
     _name = "Encoding"
 
-    def __init__(self, dataset: str | Path):
-        """Validate a dataset root without loading any subject signal data."""
+    def __init__(self, dataset: str | Path | Sequence[str | Path]):
+        """Validate dataset roots without loading any subject signal data."""
 
         super().__init__(dataset)
         self._cv = {"folds": 5, "seed": None, "expression_only": {}}
@@ -621,8 +621,12 @@ class EncodingPipeline(ModelPipeline):
         return config
 
 
-def init_pipeline(dataset: str | Path) -> EncodingPipeline:
-    """Initialize encoding for one standard mveeg dataset root."""
+def init_pipeline(dataset: str | Path | Sequence[str | Path]) -> EncodingPipeline:
+    """Initialize encoding for one mveeg dataset root or a list of them.
+
+    A list is analyzed as one cohort. Its datasets must share task, stage and
+    trial columns, and subject indices must be unique across them.
+    """
 
     return EncodingPipeline(dataset)
 
@@ -988,7 +992,9 @@ def _pool_subjects(pipeline, subjects, formula: str, parsed: Formula, progress: 
 def _prepare_subject(pipeline: EncodingPipeline, *, subject: str) -> dict[str, object]:
     """Load, select, crop and bin one subject; EEG is returned in µV."""
 
-    epochs, metadata = load_subject_epochs_and_metadata(pipeline.dataset, subject, preload=True)
+    epochs, metadata = load_subject_epochs_and_metadata(
+        pipeline._subject_dataset(subject), subject, preload=True
+    )
     if pipeline._metadata_variables:
         metadata = assign_metadata_variables(metadata, pipeline._metadata_variables)
     selected, rows = select_trials(metadata, **pipeline._trial_selection)

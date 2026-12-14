@@ -43,6 +43,9 @@ pipeline.decode(
 )
 ```
 
+`init_pipeline()` also accepts a list of dataset roots, analyzed as one cohort
+(see [several datasets](dataset.md#several-datasets-in-one-analysis)).
+
 `target` names a column after the optional metadata transform. `classes` is an
 ordered mapping from classifier labels to raw target values and must define at
 least two labels. When `evidence=None`, evidence groups exactly inherit

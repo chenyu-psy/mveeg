@@ -6,15 +6,21 @@ import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from importlib.metadata import version
 from numbers import Real
+from os import PathLike
 from pathlib import Path
 from typing import Self
 
 import numpy as np
 import pandas as pd
 
-from .._dataset.manifest import load_validated_manifest, subject_input_fingerprint
+from .._dataset.manifest import (
+    load_validated_manifest,
+    read_trial_schema,
+    subject_input_fingerprint,
+)
 from .._dataset.metadata import validate_metadata_variables
 from .._dataset.selection import read_subject_selection
+from .._dataset.trials import merge_subject_types
 from .._results.store import delete_subject, subject_state
 from .._values import is_value_list, value_list
 
@@ -22,20 +28,32 @@ DEFAULT_DROP_TYPES = ("eog", "eyegaze", "pupil", "misc")
 
 
 class ModelPipeline:
-    """Lazy model analysis bound to one manifest-backed EEG dataset.
+    """Lazy model analysis bound to one or more manifest-backed EEG datasets.
 
     Decoding and encoding pipelines share this dataset binding and the
     ``transform_metadata()``, ``select_trials()`` and ``prepare_epochs()``
-    setup methods; each adds its own model methods.
+    setup methods; each adds its own model methods. A list of datasets is
+    analyzed as one cohort.
     """
 
     # Model name used in messages, for example "Decoding".
     _name = "Model"
 
-    def __init__(self, dataset: str | Path):
-        """Validate a dataset root without loading any subject signal data."""
+    def __init__(self, dataset: str | Path | Sequence[str | Path]):
+        """Validate dataset roots without loading any subject signal data."""
 
-        self.dataset = Path(dataset).expanduser().resolve()
+        if isinstance(dataset, (str, PathLike)):
+            self.dataset: Path | tuple[Path, ...] = Path(dataset).expanduser().resolve()
+            self._roots: tuple[Path, ...] = (self.dataset,)
+        elif isinstance(dataset, (list, tuple)) and all(
+            isinstance(root, (str, PathLike)) for root in dataset
+        ):
+            if not dataset:
+                raise ValueError("dataset must name at least one dataset root.")
+            self.dataset = tuple(Path(root).expanduser().resolve() for root in dataset)
+            self._roots = self.dataset
+        else:
+            raise TypeError("dataset must be a dataset root path or a list of them.")
         self._refresh_dataset()
         self._metadata_variables: dict[str, Callable[[pd.DataFrame], object]] = {}
         self._trial_selection = {
@@ -127,9 +145,34 @@ class ModelPipeline:
         return tuple(self._manifest["subject_index"].astype(str))
 
     def _refresh_dataset(self) -> None:
-        self._manifest = load_validated_manifest(self.dataset)
-        selection = read_subject_selection(self.dataset, self.subject_indices)
-        self._excluded_subjects = frozenset(selection["subject_index"])
+        manifests = [load_validated_manifest(root) for root in self._roots]
+        excluded: set[str] = set()
+        for root, manifest in zip(self._roots, manifests, strict=True):
+            subjects = tuple(manifest["subject_index"].astype(str))
+            excluded.update(read_subject_selection(root, subjects)["subject_index"])
+        self._manifest = pd.concat(manifests, ignore_index=True)
+        self._subject_roots = {
+            str(subject): root
+            for root, manifest in zip(self._roots, manifests, strict=True)
+            for subject in manifest["subject_index"]
+        }
+        if len(self._subject_roots) < len(self._manifest):
+            index = self._manifest["subject_index"].astype(str)
+            duplicates = sorted(set(index[index.duplicated()]))
+            raise ValueError(
+                f"Subjects {duplicates} appear in more than one dataset; subject indices "
+                "must be unique across datasets."
+            )
+        for column in ("task", "stage"):
+            values = sorted(set(self._manifest[column].astype(str)))
+            if len(values) > 1:
+                raise ValueError(f"Datasets must share one {column}, found {values}.")
+        if len(self._roots) > 1:
+            try:
+                merge_subject_types({str(root): read_trial_schema(root) for root in self._roots})
+            except ValueError as error:
+                raise ValueError(f"Datasets have different trial columns. {error}") from None
+        self._excluded_subjects = frozenset(excluded)
         self.task = str(self._manifest["task"].iloc[0])
         self.stage = str(self._manifest["stage"].iloc[0])
         if self.stage not in {"prepared", "preprocessed"}:
@@ -147,11 +190,24 @@ class ModelPipeline:
 
         return {
             "mveeg_version": version("mveeg"),
-            "dataset": {"root": str(self.dataset), "task": self.task, "stage": self.stage},
+            "dataset": {
+                "root": (
+                    str(self.dataset)
+                    if isinstance(self.dataset, Path)
+                    else [str(root) for root in self.dataset]
+                ),
+                "task": self.task,
+                "stage": self.stage,
+            },
             "metadata_variables": list(self._metadata_variables),
             "trial_selection": self._trial_selection,
             "epoch_preparation": self._epoch_preparation,
         }
+
+    def _subject_dataset(self, subject: str) -> Path:
+        """Dataset root that holds one subject."""
+
+        return self._subject_roots[subject]
 
     def _included_subjects(self, *, stacklevel: int = 3) -> list[str]:
         """Subjects that ``subject_selection.tsv`` keeps; warns when none are left."""
@@ -168,7 +224,7 @@ class ModelPipeline:
 
         return {
             subject: subject_input_fingerprint(
-                self.dataset, self._manifest, subject, self._metadata_variables
+                self._subject_roots[subject], self._manifest, subject, self._metadata_variables
             )
             for subject in subjects
         }
