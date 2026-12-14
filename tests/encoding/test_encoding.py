@@ -291,7 +291,7 @@ def test_individual_bf_from_draws_uses_the_fit_without_the_population_pattern():
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
-    with pytest.warns(UserWarning, match="n_steps=2000 may not be.*n_steps=4000"):
+    with pytest.warns(UserWarning, match="iterations=2000 may not be.*iterations=4000"):
         _warn_complex_model(4, 2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -515,7 +515,8 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["n_steps"] == 2000 and config["sampler"]["n_proposals"] == 5000
+    assert config["sampler"]["iterations"] == 2000 and config["sampler"]["n_proposals"] == 5000
+    assert "n_steps" not in config["sampler"]
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
@@ -551,7 +552,7 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, n_steps=1000)
+        pipeline.estimate_subject_slopes(**arguments, iterations=1000)
     pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
@@ -570,8 +571,8 @@ def test_subject_slopes_validate_arguments(tmp_path):
         ({"recompute": "sometimes"}, ValueError, "recompute"),
         ({"prior": {"random": lognormal()}}, ValueError, "no prior class"),
         ({"seed": -1}, ValueError, "seed"),
-        ({"n_steps": 50}, ValueError, "n_steps must be an integer"),
-        ({"n_steps": 1500.0}, ValueError, "n_steps must be an integer"),
+        ({"iterations": 50}, ValueError, "iterations must be an integer"),
+        ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
     ]
     for arguments, error, message in cases:
         with pytest.raises(error, match=message):
@@ -850,8 +851,8 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"prior": {"random_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "prior": {"population_correlation": lkj()}}, "no prior class"),
         ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
-        ({"n_steps": 50}, "n_steps must be an integer"),
-        ({"n_steps": 1500.0}, "n_steps must be an integer"),
+        ({"iterations": 50}, "iterations must be an integer"),
+        ({"iterations": 1500.0}, "iterations must be an integer"),
         (
             {
                 "bf_tests": ["population_correlation"],
@@ -886,12 +887,12 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, n_steps=1000)
+        pipeline.estimate_hierarchical_slopes(**arguments, iterations=1000)
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
-    assert config["sampler"]["n_steps"] == 2000
+    assert config["sampler"]["iterations"] == 2000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)
@@ -1348,7 +1349,7 @@ def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
     assert not np.allclose(prior["log_bf"], levels["log_bf"])
 
 
-def test_hypothesis_passes_n_steps_to_the_sampler(expression_file, monkeypatch):
+def test_hypothesis_passes_iterations_to_the_sampler(expression_file, monkeypatch):
     dataset, file = expression_file
     pipeline = _expression_pipeline(dataset)
     used = []
@@ -1361,7 +1362,7 @@ def test_hypothesis_passes_n_steps_to_the_sampler(expression_file, monkeypatch):
     monkeypatch.setattr(encoding_hypotheses, "posterior_sample", record)
     base = {"name": "h", "component": "a", "hypothesis": "A - B = 0", "file": file}
     pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, progress=False)
-    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, n_steps=400, progress=False)
+    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, iterations=400, progress=False)
     assert used == [2000, 400]
 
 
@@ -1377,8 +1378,8 @@ def test_hypothesis_validates_arguments(expression_file, tmp_path):
         ({"conditions": ["A", "Q"]}, ValueError, "not conditions"),
         ({"segments": {"none": (200, 300)}}, ValueError, "contains no time bin"),
         ({"prior": {"component": lognormal()}}, ValueError, "no prior class"),
-        ({"n_steps": 50}, ValueError, "n_steps must be an integer"),
-        ({"n_steps": 1500.0}, ValueError, "n_steps must be an integer"),
+        ({"iterations": 50}, ValueError, "iterations must be an integer"),
+        ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
     ]:
         with pytest.raises(error, match=message):
             pipeline.test_hypothesis(**{**base, **arguments, "progress": False})
