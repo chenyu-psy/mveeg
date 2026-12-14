@@ -559,6 +559,10 @@ with columns `hypothesis` (the `name`), `component`, the `by` columns,
   between the log BFs from the two halves of the draws. If `effective_draws`
   is low, rerun with a larger `n_steps`.
 
+Each subject's scores are on their own patterns, so subjects need not share a
+topography; the effect is the average of their condition differences, which
+must agree in direction.
+
 Test hypotheses only where the slopes show the pattern (for example, the
 `individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are
 noise.
