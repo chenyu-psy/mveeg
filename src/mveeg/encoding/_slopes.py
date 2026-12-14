@@ -233,7 +233,11 @@ def _without(spec: ModelSpec, k: int, *, pop: bool = False, sub: bool = False) -
 
 
 def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: int) -> list[dict]:
-    """Requested BFs (natural log) for every component, from draws or bridge sampling."""
+    """Requested BFs (natural log) for every component, from draws or bridge sampling.
+
+    With draws, every BF comes from the full model's draws except ``individual``,
+    which comes from the draws of one extra fit per component (M01, all retained draws).
+    """
 
     tests = settings.bf_tests
     if not tests:
@@ -266,9 +270,17 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
             r10 = log_ml_ratio(f"sub{k}", Model(stats, _without(spec, k, sub=True)))
             rows.append(_bf_row("random", comp, None, -r10))
         if "individual" in tests:
-            r01 = log_ml_ratio(f"pop{k}", Model(stats, _without(spec, k, pop=True)))
-            r00 = log_ml_ratio(f"both{k}", Model(stats, _without(spec, k, pop=True, sub=True)))
-            rows.append(_bf_row("individual", comp, None, r01 - r00))
+            m01 = Model(stats, _without(spec, k, pop=True))
+            m00 = Model(stats, _without(spec, k, pop=True, sub=True))
+            if settings.bf_method == "draws":
+                # From the draws of M01, not of the full model: then only the subject term
+                # is dropped. When the population term is strong, both M01 and M00 lie far
+                # from the full posterior, and their two draws estimates were unreliable.
+                draws01 = posterior_draws(m01, settings.n_steps, bin_seed(seed, f"pop{k}"))
+                log_bf = -nested_log_bf(m01, draws01, m00)
+            else:
+                log_bf = log_ml_ratio(f"pop{k}", m01) - log_ml_ratio(f"both{k}", m00)
+            rows.append(_bf_row("individual", comp, None, log_bf))
 
     def correlation_log_bf(prefix: str, a: int, b: int) -> float:
         """log BF of a correlation of slopes a and b against 0.

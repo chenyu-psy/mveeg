@@ -207,9 +207,10 @@ class EncodingPipeline(ModelPipeline):
         population patterns). ``bf_tests`` chooses from ``"population"``,
         ``"random"``, ``"individual"``, ``"random_correlation"`` and
         ``"population_correlation"``; ``bf_method`` is
-        ``"draws"`` (from the full model's posterior) or ``"bridge"`` (fit each
-        reduced model). ``n_steps`` is the number of sampler steps per fit, the
-        first half warm-up (as ``iter`` in brms).
+        ``"draws"`` (from the full model's posterior; ``"individual"`` adds one
+        fit per component) or ``"bridge"`` (fit each reduced model).
+        ``n_steps`` is the number of sampler steps per fit, the first half
+        warm-up (as ``iter`` in brms).
 
         The fit is one unit written in one transaction. ``recompute="changed"``
         reuses an existing result with the same settings and data and refits
