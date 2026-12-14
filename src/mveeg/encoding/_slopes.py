@@ -28,8 +28,8 @@ from ._engine import (
     permuted_spec,
     permuted_stats,
     pooled_noise_sd,
-    posterior_draws,
     residual_basis,
+    sample_posterior,
     variance_explained,
 )
 from ._engine import within_similarity as within_draws
@@ -149,15 +149,20 @@ def fit_bin(
     stats = BinStats(A, Bn, Cn.sum(0), int((np.asarray(n) - 1).sum()), K)
     spec = _full_spec(settings, noise)
     full = Model(stats, spec)
-    evidence = integrate_bridge(full, n_steps=settings.n_steps, seed=seed)
-    draws = evidence.draws
-    bf_draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
+    # The full model's marginal likelihood is needed only by bridge BFs; both give the same draws.
+    bridge = settings.bf_method == "bridge" and bool(settings.bf_tests)
+    posterior = (integrate_bridge if bridge else sample_posterior)(
+        full, n_steps=settings.n_steps, seed=seed
+    )
+    draws = posterior.draws
+    bf_step = max(1, len(draws) // _BF_DRAWS)
+    bf_draws, bf_log_post = draws[::bf_step], posterior.log_post[::bf_step]
     summary_draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
 
     rows: dict[str, list[dict[str, object]]] = {}
-    rows["bayes_factors"] = _bayes_factors(full, evidence, bf_draws, settings, seed)
+    rows["bayes_factors"] = _bayes_factors(full, posterior, bf_draws, bf_log_post, settings, seed)
     rows["sizes"] = _sizes(full, draws, settings, noise)
-    rows["diagnostics"] = _diagnostics(full, evidence, settings)
+    rows["diagnostics"] = _diagnostics(full, posterior, settings)
     patterns = _patterns(full, summary_draws, settings, scale, sigma, seed)
     rows.update(patterns)
     rows["r2"] = _r2(full, summary_draws, settings, A / np.asarray(n)[:, None, None], seed)
@@ -165,34 +170,6 @@ def fit_bin(
         rows["similarity"] = _similarity(full, summary_draws, settings, seed)
         rows["noise_scales"] = [{"subject": s, "scale": float(v)} for s, v in enumerate(sigma)]
     return rows
-
-
-def fit_patterns(
-    A: np.ndarray, B: np.ndarray, C: np.ndarray, n: int, *, settings: FitSettings, seed: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Posterior means of one subject's slope patterns and channel covariance in one bin.
-
-    The subject model of ``estimate_subject_slopes()`` (same formula grammar
-    and prior), fitted to ``A`` (m, m), ``B`` (m, p), ``C`` (p, p) in µV.
-    Returns the patterns (K, p) per code SD and E[Sigma] (p, p) in µV², both
-    exact mixtures over the posterior draws of the pattern sizes.
-    """
-
-    A, B, C, n = A[None], B[None], C[None], np.array([n])
-    noise = pooled_noise_sd(A, B, C, n)
-    K = len(settings.components)
-    stats = BinStats(A, B, C[0], int(n[0] - 1), K)
-    full = Model(stats, _full_spec(settings, noise))
-    draws = posterior_draws(full, seed=seed)
-    draws = draws[:: max(1, len(draws) // _SUMMARY_DRAWS)]
-    p = B.shape[2]
-    pattern, quad = np.zeros((K, p)), np.zeros((p, p))
-    for chunk in np.array_split(draws, max(1, len(draws) // _CHUNK)):
-        mom = full.solve(chunk, moments=True)
-        pattern += mom["mu_pop"][:, :K].sum(0)
-        quad += mom["quad"].sum(0)
-    # Sigma | y, sizes is inverse-Wishart(Q, n_eff): E[Sigma] = Q / (n_eff - p - 1).
-    return pattern / len(draws), quad / len(draws) / (stats.n_eff - p - 1)
 
 
 def _full_spec(settings: FitSettings, noise: float) -> ModelSpec:
@@ -230,11 +207,16 @@ def _without(spec: ModelSpec, k: int, *, pop: bool = False, sub: bool = False) -
     )
 
 
-def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: int) -> list[dict]:
+def _bayes_factors(
+    full: Model, evidence, draws, log_post, settings: FitSettings, seed: int
+) -> list[dict]:
     """Requested BFs (natural log) for every component, from draws or bridge sampling.
 
-    With draws, every BF comes from the full model's draws except ``individual``,
-    which comes from the draws of one extra fit per component (M01, all retained draws).
+    ``evidence`` carries the full model's log marginal likelihood when
+    ``bf_method`` is ``"bridge"``. With draws, every BF comes from the full
+    model's draws (``log_post`` is their log posterior from the sampler) except
+    ``individual``, which comes from the draws of one extra fit per component
+    (M01, all retained draws).
     """
 
     tests = settings.bf_tests
@@ -244,7 +226,7 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
     K = len(comps)
     stats, spec = full.stats, full.spec
     rows = []
-    lq1 = full.log_post(draws) if settings.bf_method == "draws" else None
+    lq1 = log_post if settings.bf_method == "draws" else None
     cache: dict[str, float] = {}
 
     def log_ml_ratio(key: str, model) -> float:
@@ -274,8 +256,10 @@ def _bayes_factors(full: Model, evidence, draws, settings: FitSettings, seed: in
                 # From the draws of M01, not of the full model: then only the subject term
                 # is dropped. When the population term is strong, both M01 and M00 lie far
                 # from the full posterior, and their two draws estimates were unreliable.
-                draws01 = posterior_draws(m01, settings.n_steps, bin_seed(seed, f"pop{k}"))
-                log_bf = -nested_log_bf(m01, draws01, m00)
+                m01_post = sample_posterior(
+                    m01, n_steps=settings.n_steps, seed=bin_seed(seed, f"pop{k}")
+                )
+                log_bf = -nested_log_bf(m01, m01_post.draws, m00, m01_post.log_post)
             else:
                 log_bf = log_ml_ratio(f"pop{k}", m01) - log_ml_ratio(f"both{k}", m00)
             rows.append(_bf_row("individual", comp, None, log_bf))
@@ -372,17 +356,16 @@ def _sizes(full: Model, draws, settings: FitSettings, noise: float) -> list[dict
     return rows
 
 
-def _diagnostics(full: Model, evidence, settings: FitSettings) -> list[dict]:
-    """Effective draws per reported parameter and the full model's half-split check."""
+def _diagnostics(full: Model, posterior, settings: FitSettings) -> list[dict]:
+    """Effective draws per reported parameter."""
     rows = []
-    chain = evidence.draws.reshape(-1, evidence.n_walkers, full.dim)
+    chain = posterior.draws.reshape(-1, posterior.n_walkers, full.dim)
     for name, (cls, predictor) in _parameter_names(full, settings).items():
         j = full.names.index(name)
         rows.append(
             {
                 "parameter": f"{cls}[{predictor}]",
-                "effective_draws": float(evidence.ess[j]),
-                "half_split": float(evidence.half_split),
+                "effective_draws": float(posterior.ess[j]),
             }
         )
     steps, walkers, dim = chain.shape
@@ -401,7 +384,6 @@ def _diagnostics(full: Model, evidence, settings: FitSettings) -> list[dict]:
                     {
                         "parameter": f"{cls}[{ids[i]},{ids[j]}]",
                         "effective_draws": ess_1d(R[:, :, i, j]),
-                        "half_split": float(evidence.half_split),
                     }
                 )
     return rows

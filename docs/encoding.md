@@ -12,10 +12,10 @@ Two analyses share one model and one formula grammar:
 - `estimate_hierarchical_slopes()` pools all subjects in one hierarchical
   (multilevel, linear mixed) model. Use it for population-level conclusions.
 - `estimate_subject_slopes()` fits each subject alone. Use it for
-  per-participant estimates, for example to screen participants or for
-  individual-level analyses.
+  per-participant estimates and analyses, for example to screen
+  participants.
 
-Pattern expression builds on the subject model:
+Pattern expression uses the subject formula, without its priors:
 
 - `estimate_expression()` scores every trial on its subject's patterns,
   cross-validated, to show how strongly each condition expresses a pattern.
@@ -47,7 +47,7 @@ pipeline.estimate_hierarchical_slopes(
     prior=None,
     bf_tests=["population", "random", "individual"],
     bf_method="draws",
-    n_steps=2000,
+    iterations=2000,
     file="results/slopes.duckdb",
     recompute="changed",
     seed=None,
@@ -102,13 +102,13 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
-followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
-(default 2000, the first half warm-up) is the number of sampler steps of every
-fit in a bin, including the reduced models of `bf_method="bridge"` and the
-extra fits of the `individual` test; it plays the
-role of `iter` in brms. Subject fits use 1000 steps. The other settings (5000
-bridge proposals, three optimizer starts) are internal, and all are recorded in
-`analysis.config`.
+followed by bridge sampling. `iterations` (default 2000, the first half
+warm-up, like `iter` in brms) is the number of sampler iterations of every fit
+in a bin, including the reduced models of `bf_method="bridge"` and the extra
+fits of the `individual` test. `estimate_subject_slopes()`,
+`estimate_hierarchical_slopes()` and `test_hypothesis()` all take it. The
+other settings (5000 bridge proposals, three optimizer starts) are internal,
+and all are recorded in `analysis.config`.
 
 ### Pooling
 
@@ -308,7 +308,7 @@ show patterns that do not share a direction or topography, so the average
 cancels out. There is no overall BF: M11 vs M00 equals `population +
 individual` on the log scale.
 
-**`random` is the individual-differences question.** Evidence for `random`
+**`random` asks whether people differ.** Evidence for `random`
 says that people's patterns differ more than trial noise explains. Evidence
 against it says the shared pattern describes everyone.
 
@@ -346,8 +346,8 @@ and both cases below give a warning (the second whatever BFs are requested):
   data with 80 subjects and five components, a pair whose bridge log BF was
   0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
 - With more than three correlated components (deviations with `|`, or
-  population patterns with an `lkj()` prior), `n_steps=2000` may not be
-  enough for the correlations to settle. Rerun with `n_steps=4000` and
+  population patterns with an `lkj()` prior), `iterations=2000` may not be
+  enough for the correlations to settle. Rerun with `iterations=4000` and
   compare the correlation intervals and BFs. A single short run cannot show
   tails the sampler never reached, so no convergence statistic is reported
   for this. The cutoff comes from a check on simulated and real EEG data, not
@@ -377,7 +377,7 @@ a between-person correlation: at each electrode, the correlation across
 people of their deviations from the population slopes of A and of B, pooled
 over electrodes. With one electrode it would ask whether people with a
 stronger-than-average effect of A also show a stronger-than-average effect of
-B. With many electrodes it mixes individual differences with topography. If
+B. With many electrodes it mixes differences between people with topography. If
 people differ only in overall strength (a person shows both patterns 20% more
 strongly), their deviations are 0.2 times each population pattern; when the
 two population patterns have opposite signs at the same electrodes, the
@@ -412,13 +412,13 @@ pattern explains, and `individual` the share that a person's own pattern
 estimated deviation variance; it matches the `individual` size. A
 component's `population` unique R² divided by its `individual` unique R² is
 the share of a person's pattern that is shared: 1 means everyone shows the
-population pattern, 0 means patterns are individual. The subject
+population pattern, 0 means no part of the patterns is shared. The subject
 file has each subject's own value (`r2_subjects`). A condition term
 `(1 | condition)` is not counted in R²; its variance stays in the
 denominator, as it would in the noise without the term.
 
 Single-trial R² is small because most of a trial's EEG is activity unrelated
-to the task: in a 12-subject working-memory dataset the individual R² of three
+to the task: in a 12-subject working-memory dataset the `individual` R² of three
 components was 0.3–0.7% after stimulus onset. The same effect explains much
 more of averaged data: with single-trial R² r and t trials per average, about
 r / (r + (1 − r) / t), so 0.7% becomes about 41% of the variance of
@@ -434,8 +434,8 @@ patterns and deviations with partial pooling, and gives every population BF.
 `estimate_subject_slopes()` fits each subject with the same model, prior and
 grammar (without a subject term) and saves subject-level results only. Use it
 to screen participants (partial pooling in the hierarchical fit can hide a
-participant who lacks the shared pattern), for individual-level analyses, and
-for per-participant BFs. Its limits:
+participant who lacks the shared pattern) and for per-participant analyses
+and BFs. Its limits:
 
 - no population patterns, population BFs or similarity;
 - weak patterns are shrunk toward 0 by each subject's prior, so an average of
@@ -455,8 +455,9 @@ The two files use the same table names for the same content
 ## Pattern expression
 
 Expression shows how strongly each trial, and so each condition, carries a
-component's pattern. Patterns come from the subject model and are always
-cross-validated, so a trial is never scored by a model that saw it.
+component's pattern. Patterns are each subject's least-squares patterns for
+the formula and are always cross-validated, so a trial is never scored by a
+model that saw it.
 
 ```python
 pipeline.setup_cv(folds=5, seed=None, expression_only={})
@@ -587,7 +588,12 @@ with columns `hypothesis` (the `name`), `component`, the `by` columns,
   hypothesis and its opposite.
 - `effective_draws` is the smallest effective number of posterior draws
   among the sampled variances; `half_split` is the absolute difference
-  between the log BFs from the two halves of the draws.
+  between the log BFs from the two halves of the draws. If `effective_draws`
+  is low, rerun with a larger `iterations`.
+
+Each subject's scores are on their own patterns, so subjects need not share a
+topography; the effect is the average of their condition differences, which
+must agree in direction.
 
 Test hypotheses only where the slopes show the pattern (for example, the
 `individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are
@@ -625,7 +631,7 @@ keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
 For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
-`bf_method`, `n_steps`, `condition`, CV, `generalization`, trial selection, epoch
+`bf_method`, `iterations`, `condition`, CV, `generalization`, trial selection, epoch
 preparation or seed) raise an error unless
 `recompute="all"` or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.
@@ -668,7 +674,7 @@ Hierarchical file (`estimate_hierarchical_slopes()`):
 | `similarity_population` | time, component_a, component_b, measure, mean, lo, hi |
 | `bayes_factors_population` | time, test, component, component_b, log_bf |
 | `noise_scales_subjects` | subject_index, time, scale |
-| `diagnostics_population` | time, parameter, effective_draws, half_split |
+| `diagnostics_population` | time, parameter, effective_draws |
 
 Subject file (`estimate_subject_slopes()`):
 
@@ -678,7 +684,7 @@ Subject file (`estimate_subject_slopes()`):
 | `sizes_subjects` | subject_index, time, predictor, class, mean, lo, hi |
 | `r2_subjects` | subject_index, time, measure, component, mean, lo, hi |
 | `bayes_factors_subjects` | subject_index, time, test, component, log_bf |
-| `diagnostics_subjects` | subject_index, time, parameter, effective_draws, half_split |
+| `diagnostics_subjects` | subject_index, time, parameter, effective_draws |
 | `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
 
 Expression file (`estimate_expression()`):
@@ -725,11 +731,9 @@ Details:
   `random_correlation` and `population_correlation`.
 - **Diagnostics.** One row per sampled parameter, named `class[predictor]`
   (for example `population[color]`, `random_correlation[color,number]`).
-  `effective_draws` is the effective number of posterior draws;
-  `half_split` is the absolute difference between the full model's bridge
-  estimates from the two halves of the draws (log units), the same for every
-  parameter of a fit.
-- **Design diagnostics.** Rank and condition number of the intercept plus
+  `effective_draws` is the effective number of posterior draws. If it is
+  low, rerun with a larger `iterations`.
+- **Design diagnostics.** Condition number of the intercept plus
   components, trial counts of interaction cells (warning below 20), and the
   condition-level condition number with a condition term.
 

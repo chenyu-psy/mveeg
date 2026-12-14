@@ -21,6 +21,7 @@ from mveeg.encoding._engine import (
     permuted_stats,
     posterior_draws,
     residual_basis,
+    sample_posterior,
     variance_explained,
     within_similarity,
 )
@@ -462,3 +463,17 @@ def test_variance_explained_separates_population_and_individual_patterns():
     assert r2["population"][:, 0].mean() < 0.1 * truth
     # One component: its unique R² is the total.
     assert np.allclose(r2["individual"][:, 1], r2["individual"][:, 0])
+
+
+def test_saved_log_posterior_equals_recomputation():
+    # BFs from draws reuse the sampler's log posterior instead of evaluating it again.
+    st = _two_codes(1, S=3, d=0.5, c=0.0, rho=0.3)
+    spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=True)
+    model = Model(st, spec)
+    ev = integrate_bridge(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(ev.log_post, model.log_post(ev.draws))
+    post = sample_posterior(model, n_steps=200, seed=1)
+    np.testing.assert_array_equal(post.log_post, model.log_post(post.draws))
+    # Sampling without the bridge step gives the same draws as integrate_bridge.
+    np.testing.assert_array_equal(post.draws, ev.draws)
+    np.testing.assert_array_equal(post.ess, ev.ess)
