@@ -12,13 +12,10 @@ import pandas as pd
 from joblib import Parallel, delayed
 from tqdm.auto import tqdm
 
-from .._analysis.epochs import prepare_subject_epochs
 from .._analysis.jobs import resolve_n_jobs
 from .._analysis.pipeline import ModelPipeline
 from .._analysis.settings import cv_integers, resolve_seed, validate_seed
 from .._analysis.subjects import save_subjects
-from .._dataset.manifest import load_subject_epochs_and_metadata
-from .._dataset.metadata import assign_metadata_variables
 from .._results.store import check_analysis_settings, subject_state
 from .._values import is_value_list
 from ._engine import SAMPLER
@@ -1010,13 +1007,9 @@ def _pool_subjects(pipeline, subjects, formula: str, parsed: Formula, progress: 
 def _prepare_subject(pipeline: EncodingPipeline, *, subject: str) -> dict[str, object]:
     """Load, select, crop and bin one subject; EEG is returned in µV."""
 
-    epochs, metadata = load_subject_epochs_and_metadata(
-        pipeline._subject_dataset(subject), subject, preload=True
-    )
-    if pipeline._metadata_variables:
-        metadata = assign_metadata_variables(metadata, pipeline._metadata_variables)
+    epochs, metadata = pipeline._load_subject(subject)
     selected, rows = select_trials(metadata, **pipeline._trial_selection)
-    data, time_bins, channels = prepare_subject_epochs(epochs, rows, **pipeline._epoch_preparation)
+    data, time_bins, channels = pipeline._bin_epochs(epochs, rows)
     # MNE stores EEG in volts; the slope model works in µV.
     data = data * 1e6
     leading = ["subject_index", "epoch_index"]
