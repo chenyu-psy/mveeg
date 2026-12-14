@@ -265,11 +265,7 @@ class EncodingPipeline(ModelPipeline):
         warmup = _validate_steps(warmup, "warmup")
         iterations = _validate_steps(iterations, "iterations")
         _warn_correlation_bfs(tests, bf_method)
-        n_correlated = max(
-            len(parsed.random) if correlated else 0,
-            len(parsed.components) if isinstance(priors.get("population_correlation"), LKJ) else 0,
-        )
-        _warn_complex_model(n_correlated, warmup)
+        _warn_many_components(len(parsed.components), iterations)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -690,18 +686,12 @@ def _warn_correlation_bfs(tests: Sequence[str], bf_method: str) -> None:
         )
 
 
-# Above this many correlated components (deviations with '|', or population
-# patterns with an lkj() prior), 2000 sampler steps (half warm-up) did not
-# always settle the correlations in a check on real EEG data.
-_SIMPLE_CORRELATED = 3
-
-
-def _warn_complex_model(n_correlated: int, warmup: int) -> None:
-    """Warn that the sampler may need a longer warm-up for many correlated components."""
-    if n_correlated > _SIMPLE_CORRELATED:
+# In real EEG data with five components, 1000 kept draws left an evidence error
+# of 0.27 log units against long runs, and 2000 brought it to 0.09.
+def _warn_many_components(n_components: int, iterations: int) -> None:
+    if n_components > 3 and iterations == 1000:
         warnings.warn(
-            f"With {n_correlated} correlated components, warmup={warmup} may not be "
-            "enough for the correlations to settle; rerun with warmup=3000 and compare.",
+            "With more than three components, the default of 1000 iterations may not be enough.",
             stacklevel=3,
         )
 

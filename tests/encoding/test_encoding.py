@@ -34,7 +34,7 @@ from mveeg.encoding._expression import (
     score_subject,
 )
 from mveeg.encoding._hypotheses import contrast_weights, fit_contrast, parse_hypothesis
-from mveeg.encoding._pipeline import _prior_config, _warn_complex_model, _warn_correlation_bfs
+from mveeg.encoding._pipeline import _prior_config, _warn_correlation_bfs, _warn_many_components
 from mveeg.encoding._prepare import build_design, parse_formula
 from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
 from mveeg.encoding._slopes import (
@@ -338,16 +338,17 @@ def test_full_model_bridge_runs_only_for_bridge_bfs(monkeypatch):
     assert bridge_rows["sizes"] == draws_rows["sizes"]
 
 
-def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
+def test_warnings_for_correlation_bfs_from_draws_and_many_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
-    with pytest.warns(UserWarning, match="warmup=1000 may not be.*warmup=3000"):
-        _warn_complex_model(4, 1000)
+    with pytest.warns(UserWarning, match="default of 1000 iterations may not be enough"):
+        _warn_many_components(4, 1000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _warn_correlation_bfs(["population_correlation"], "bridge")
         _warn_correlation_bfs(["population", "random"], "draws")
-        _warn_complex_model(3, 1000)
+        _warn_many_components(3, 1000)
+        _warn_many_components(4, 2000)
 
 
 # ---------------------------------------------------------------------------

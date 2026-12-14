@@ -110,8 +110,11 @@ draws of `iterations` more (default 1000). Unlike brms's `iter`, `iterations`
 does not include the warm-up. In simulated data with 1–5 components and
 3–15 subjects, 250 warm-up steps gave the same results as 3000; with 1000
 kept draws, interval ends were within about 4% of the interval width of
-long-run values. Raise `warmup` when the chains may not have settled, and
-`iterations` for more precise summaries.
+long-run values. With more than three components, use more than the
+default 1000 iterations (a warning says so): in EEG data with five
+components, 1000 kept draws left an evidence error of 0.27 log units against
+long runs, and 2000 brought it to 0.09. Raise `warmup` when the chains may not
+have settled, and `iterations` for more precise summaries.
 `estimate_subject_slopes()`, `estimate_hierarchical_slopes()` and
 `test_hypothesis()` all take both. The other settings (5000 bridge proposals, three optimizer starts) are internal,
 and all are recorded in `analysis.config`.
@@ -345,19 +348,10 @@ BFs beyond about ±10 log units are strong evidence with either method, but
 with `"draws"` their exact value is imprecise; use `"bridge"` when exact
 values matter. Only the models the requested tests need are fitted.
 
-Correlation BFs (`random_correlation`, `population_correlation`) need care,
-and both cases below give a warning (the second whatever BFs are requested):
-
-- With `"draws"` they can overstate the evidence for a correlation. In EEG
-  data with 80 subjects and five components, a pair whose bridge log BF was
-  0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
-- With more than three correlated components (deviations with `|`, or
-  population patterns with an `lkj()` prior), `warmup=500` may not be
-  enough for the correlations to settle. Rerun with `warmup=3000` and
-  compare the correlation intervals and BFs. A single short run cannot show
-  tails the sampler never reached, so no convergence statistic is reported
-  for this. The cutoff comes from a check on simulated and real EEG data, not
-  from a rule.
+Correlation BFs (`random_correlation`, `population_correlation`) from
+`"draws"` can overstate the evidence for a correlation, and give a warning.
+In EEG data with 80 subjects and five components, a pair whose bridge log BF
+was 0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
 
 ## Similarity (hierarchical)
 
