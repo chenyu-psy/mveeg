@@ -425,6 +425,7 @@ class EncodingPipeline(ModelPipeline):
         conditions: Sequence[object] | None = None,
         segments: Mapping[str, Sequence[float]] | None = None,
         prior: Mapping[str, object] | None = None,
+        n_steps: int = 2000,
         file: str | Path,
         n_jobs: int = 1,
         progress: bool = True,
@@ -452,7 +453,9 @@ class EncodingPipeline(ModelPipeline):
         the subject deviations (``log_bf`` > 0 favors an effect); ``>`` and
         ``<`` give the posterior probability and the log ratio of the
         probabilities of the hypothesis and its opposite. ``effective_draws``
-        and ``half_split`` check the sampler, as in the slopes diagnostics.
+        and ``half_split`` check the sampler, as in the slopes diagnostics;
+        ``n_steps`` is the number of sampler steps per fit, the first half
+        warm-up.
         Prior classes are
         ``"population"``, ``"random"`` and ``"condition"``, in µV per code SD
         as for the slopes and converted per bin with the subjects' channel
@@ -471,6 +474,7 @@ class EncodingPipeline(ModelPipeline):
             classes={"population": LogNormal, "random": LogNormal, "condition": LogNormal},
             function="test_hypothesis",
         )
+        n_steps = _validate_n_steps(n_steps)
         n_jobs = resolve_n_jobs(n_jobs)
 
         saved = read_expression_scores(result_path(file), component=component, segments=segments)
@@ -530,6 +534,7 @@ class EncodingPipeline(ModelPipeline):
                         priors=priors,
                         prior_scale=prior_scale,
                         test=parsed.test,
+                        n_steps=n_steps,
                         seed=bin_seed(config["seed"], name, value, g),
                     )
                 )

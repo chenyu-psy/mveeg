@@ -106,7 +106,8 @@ followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
 (default 2000, the first half warm-up) is the number of sampler steps of every
 fit in a bin, including the reduced models of `bf_method="bridge"` and the
 extra fits of the `individual` test; it plays the
-role of `iter` in brms. Subject fits use 1000 steps. The other settings (5000
+role of `iter` in brms. `test_hypothesis()` also takes `n_steps` (default
+2000); subject fits use 1000 steps. The other settings (5000
 bridge proposals, three optimizer starts) are internal, and all are recorded in
 `analysis.config`.
 
@@ -556,7 +557,8 @@ with columns `hypothesis` (the `name`), `component`, the `by` columns,
   hypothesis and its opposite.
 - `effective_draws` is the smallest effective number of posterior draws
   among the sampled variances; `half_split` is the absolute difference
-  between the log BFs from the two halves of the draws.
+  between the log BFs from the two halves of the draws. If `effective_draws`
+  is low, rerun with a larger `n_steps`.
 
 Test hypotheses only where the slopes show the pattern (for example, the
 `individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are

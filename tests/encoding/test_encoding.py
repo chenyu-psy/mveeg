@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import mveeg.encoding._hypotheses as encoding_hypotheses
 import mveeg.encoding._pipeline as encoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
@@ -1128,7 +1129,7 @@ def _contrast_data(effect, seed, *, subjects=8, codes=(0.0, 1.0, 2.0, 3.0)):
 
 def test_contrast_fit_recovers_the_effect_and_its_evidence():
     priors = {name: lognormal() for name in ("population", "random", "condition")}
-    arguments = {"priors": priors, "prior_scale": 1.0, "seed": 0}
+    arguments = {"priors": priors, "prior_scale": 1.0, "n_steps": 1000, "seed": 0}
     large = fit_contrast(*_contrast_data(0.4, seed=1), test="=", **arguments)
     assert large["lo"] < 0.4 < large["hi"] and large["lo"] > 0
     assert large["log_bf"] > 3 and np.isnan(large["probability"])
@@ -1343,6 +1344,23 @@ def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
     assert not np.allclose(prior["log_bf"], levels["log_bf"])
 
 
+def test_hypothesis_passes_n_steps_to_the_sampler(expression_file, monkeypatch):
+    dataset, file = expression_file
+    pipeline = _expression_pipeline(dataset)
+    used = []
+    sample = encoding_hypotheses.posterior_sample
+
+    def record(model, n_steps, seed):
+        used.append(n_steps)
+        return sample(model, n_steps, seed)
+
+    monkeypatch.setattr(encoding_hypotheses, "posterior_sample", record)
+    base = {"name": "h", "component": "a", "hypothesis": "A - B = 0", "file": file}
+    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, progress=False)
+    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, n_steps=400, progress=False)
+    assert used == [2000, 400]
+
+
 def test_hypothesis_validates_arguments(expression_file, tmp_path):
     dataset, file = expression_file
     pipeline = _expression_pipeline(dataset)
@@ -1355,6 +1373,8 @@ def test_hypothesis_validates_arguments(expression_file, tmp_path):
         ({"conditions": ["A", "Q"]}, ValueError, "not conditions"),
         ({"segments": {"none": (200, 300)}}, ValueError, "contains no time bin"),
         ({"prior": {"component": lognormal()}}, ValueError, "no prior class"),
+        ({"n_steps": 50}, ValueError, "n_steps must be an integer"),
+        ({"n_steps": 1500.0}, ValueError, "n_steps must be an integer"),
     ]:
         with pytest.raises(error, match=message):
             pipeline.test_hypothesis(**{**base, **arguments, "progress": False})
