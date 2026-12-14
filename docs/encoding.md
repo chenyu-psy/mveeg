@@ -47,7 +47,8 @@ pipeline.estimate_hierarchical_slopes(
     prior=None,
     bf_tests=["population", "random", "individual"],
     bf_method="draws",
-    iterations=2000,
+    warmup=1000,
+    iterations=1000,
     file="results/slopes.duckdb",
     recompute="changed",
     seed=None,
@@ -102,12 +103,14 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
-followed by bridge sampling. `iterations` (default 2000, the first half
-warm-up, like `iter` in brms) is the number of sampler iterations of every fit
-in a bin, including the reduced models of `bf_method="bridge"` and the extra
-fits of the `individual` test. `estimate_subject_slopes()`,
-`estimate_hierarchical_slopes()` and `test_hypothesis()` all take it. The
-other settings (5000 bridge proposals, three optimizer starts) are internal,
+followed by bridge sampling. Every fit in a bin, including the reduced models
+of `bf_method="bridge"` and the extra fits of the `individual` test, runs
+`warmup` sampler steps (default 1000), which are discarded, then keeps the
+draws of `iterations` more (default 1000). Unlike brms's `iter`, `iterations`
+does not include the warm-up. Raise `warmup` when the chains may not have
+settled, and `iterations` for more precise summaries.
+`estimate_subject_slopes()`, `estimate_hierarchical_slopes()` and
+`test_hypothesis()` all take both. The other settings (5000 bridge proposals, three optimizer starts) are internal,
 and all are recorded in `analysis.config`.
 
 ### Pooling
@@ -346,8 +349,8 @@ and both cases below give a warning (the second whatever BFs are requested):
   data with 80 subjects and five components, a pair whose bridge log BF was
   0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
 - With more than three correlated components (deviations with `|`, or
-  population patterns with an `lkj()` prior), `iterations=2000` may not be
-  enough for the correlations to settle. Rerun with `iterations=4000` and
+  population patterns with an `lkj()` prior), `warmup=1000` may not be
+  enough for the correlations to settle. Rerun with `warmup=3000` and
   compare the correlation intervals and BFs. A single short run cannot show
   tails the sampler never reached, so no convergence statistic is reported
   for this. The cutoff comes from a check on simulated and real EEG data, not
@@ -631,9 +634,9 @@ keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
 For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
-`bf_method`, `iterations`, `condition`, CV, `generalization`, trial selection, epoch
-preparation or seed) raise an error unless
-`recompute="all"` or another file is used. With `seed=None`, the first run
+`bf_method`, `warmup`, `iterations`, `condition`, CV, `generalization`, trial
+selection, epoch preparation or seed) raise an error unless `recompute="all"`
+or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.
 
 ## DuckDB tables

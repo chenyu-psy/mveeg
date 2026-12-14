@@ -103,7 +103,8 @@ class EncodingPipeline(ModelPipeline):
         prior: Mapping[str, object] | None = None,
         bf_tests: Sequence[str] | None = None,
         bf_method: str = "draws",
-        iterations: int = 2000,
+        warmup: int = 1000,
+        iterations: int = 1000,
         file: str | Path,
         recompute: str = "never",
         seed: int | None = None,
@@ -120,8 +121,8 @@ class EncodingPipeline(ModelPipeline):
         log BF of the model with versus without that component ("does this
         person show the pattern"). Results are per subject only: population
         conclusions come from ``estimate_hierarchical_slopes()``.
-        ``iterations`` is the number of sampler iterations per fit, the first
-        half warm-up.
+        Each fit runs ``warmup`` sampler steps, then keeps the draws of
+        ``iterations`` more.
 
         Subjects are saved one at a time. ``recompute`` is ``"never"`` (reuse
         complete subjects), ``"changed"`` (also refit subjects whose input
@@ -136,7 +137,8 @@ class EncodingPipeline(ModelPipeline):
         )
         tests = _validate_bf_tests(bf_tests, {"component"}, "estimate_subject_slopes")
         _validate_bf_method(bf_method)
-        iterations = _validate_iterations(iterations)
+        warmup = _validate_steps(warmup, "warmup")
+        iterations = _validate_steps(iterations, "iterations")
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -144,7 +146,7 @@ class EncodingPipeline(ModelPipeline):
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
         config = self._slope_config(
-            "subject_slopes", parsed, priors, tests, bf_method, seed, iterations=iterations
+            "subject_slopes", parsed, priors, tests, bf_method, seed, warmup, iterations
         )
         analysis_fingerprint, reset = check_analysis_settings(path, existing, config, recompute)
         initialize_subject_store(
@@ -170,7 +172,8 @@ class EncodingPipeline(ModelPipeline):
             priors=priors,
             bf_tests=tests,
             bf_method=bf_method,
-            n_steps=iterations,
+            warmup=warmup,
+            iterations=iterations,
         )
         save_subjects(
             path,
@@ -192,7 +195,8 @@ class EncodingPipeline(ModelPipeline):
         prior: Mapping[str, object] | None = None,
         bf_tests: Sequence[str] | None = None,
         bf_method: str = "draws",
-        iterations: int = 2000,
+        warmup: int = 1000,
+        iterations: int = 1000,
         file: str | Path,
         recompute: str = "changed",
         seed: int | None = None,
@@ -213,8 +217,8 @@ class EncodingPipeline(ModelPipeline):
         ``"population_correlation"``; ``bf_method`` is
         ``"draws"`` (from the full model's posterior; ``"individual"`` adds one
         fit per component) or ``"bridge"`` (fit each reduced model).
-        ``iterations`` is the number of sampler iterations per fit, the first
-        half warm-up (as ``iter`` in brms).
+        Each fit runs ``warmup`` sampler steps, then keeps the draws of
+        ``iterations`` more (brms's ``iter`` counts both).
 
         The fit is one unit written in one transaction. ``recompute="changed"``
         reuses an existing result with the same settings and data and refits
@@ -258,13 +262,14 @@ class EncodingPipeline(ModelPipeline):
                 "least two components: write them as (a + b | subject), not '||'."
             )
         _validate_bf_method(bf_method)
-        iterations = _validate_iterations(iterations)
+        warmup = _validate_steps(warmup, "warmup")
+        iterations = _validate_steps(iterations, "iterations")
         _warn_correlation_bfs(tests, bf_method)
         n_correlated = max(
             len(parsed.random) if correlated else 0,
             len(parsed.components) if isinstance(priors.get("population_correlation"), LKJ) else 0,
         )
-        _warn_complex_model(n_correlated, iterations)
+        _warn_complex_model(n_correlated, warmup)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
@@ -272,7 +277,7 @@ class EncodingPipeline(ModelPipeline):
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
         config = self._slope_config(
-            "hierarchical_slopes", parsed, priors, tests, bf_method, seed, iterations=iterations
+            "hierarchical_slopes", parsed, priors, tests, bf_method, seed, warmup, iterations
         )
         analysis_fingerprint, _reset = check_analysis_settings(path, existing, config, recompute)
 
@@ -300,7 +305,8 @@ class EncodingPipeline(ModelPipeline):
             priors=priors,
             bf_tests=tests,
             bf_method=bf_method,
-            n_steps=iterations,
+            warmup=warmup,
+            iterations=iterations,
         )
         K = len(parsed.components)
         transforms = [design_transform(K, scale, conditions, s.conditions) for s in stats]
@@ -436,7 +442,8 @@ class EncodingPipeline(ModelPipeline):
         conditions: Sequence[object] | None = None,
         segments: Mapping[str, Sequence[float]] | None = None,
         prior: Mapping[str, object] | None = None,
-        iterations: int = 2000,
+        warmup: int = 1000,
+        iterations: int = 1000,
         file: str | Path,
         n_jobs: int = 1,
         progress: bool = True,
@@ -464,9 +471,8 @@ class EncodingPipeline(ModelPipeline):
         the subject deviations (``log_bf`` > 0 favors an effect); ``>`` and
         ``<`` give the posterior probability and the log ratio of the
         probabilities of the hypothesis and its opposite. ``effective_draws``
-        and ``half_split`` check the sampler;
-        ``iterations`` is the number of sampler iterations per fit, the first
-        half warm-up.
+        and ``half_split`` check the sampler; each fit runs ``warmup`` sampler
+        steps, then keeps the draws of ``iterations`` more.
         Prior classes are
         ``"population"``, ``"random"`` and ``"condition"``, in µV per code SD
         as for the slopes and converted per bin with the subjects' channel
@@ -485,7 +491,8 @@ class EncodingPipeline(ModelPipeline):
             classes={"population": LogNormal, "random": LogNormal, "condition": LogNormal},
             function="test_hypothesis",
         )
-        iterations = _validate_iterations(iterations)
+        warmup = _validate_steps(warmup, "warmup")
+        iterations = _validate_steps(iterations, "iterations")
         n_jobs = resolve_n_jobs(n_jobs)
 
         saved = read_expression_scores(result_path(file), component=component, segments=segments)
@@ -545,7 +552,8 @@ class EncodingPipeline(ModelPipeline):
                         priors=priors,
                         prior_scale=prior_scale,
                         test=parsed.test,
-                        n_steps=iterations,
+                        warmup=warmup,
+                        iterations=iterations,
                         seed=bin_seed(config["seed"], name, value, g),
                     )
                 )
@@ -568,7 +576,7 @@ class EncodingPipeline(ModelPipeline):
         return {**self._common_config(), "analysis": analysis, "seed": seed}
 
     def _slope_config(
-        self, analysis, parsed, priors, tests, bf_method, seed, *, iterations
+        self, analysis, parsed, priors, tests, bf_method, seed, warmup, iterations
     ) -> dict:
         config = self._base_config(analysis, seed)
         config.update(
@@ -580,6 +588,7 @@ class EncodingPipeline(ModelPipeline):
                 "bf_method": bf_method,
                 "sampler": {
                     **_sampler_config(),
+                    "warmup": warmup,
                     "iterations": iterations,
                     "bf_draws": _BF_DRAWS,
                     "summary_draws": _SUMMARY_DRAWS,
@@ -655,7 +664,6 @@ def _sampler_config() -> dict:
         "method": SAMPLER["method"],
         "n_proposals": SAMPLER["n_proposals"],
         "walkers": "max(4 x parameters, 24)",
-        "warm_up": "first half of the iterations",
         "optimizer_starts": 3,
     }
 
@@ -683,29 +691,25 @@ def _warn_correlation_bfs(tests: Sequence[str], bf_method: str) -> None:
 
 
 # Above this many correlated components (deviations with '|', or population
-# patterns with an lkj() prior), 2000 iterations did not always settle the
-# correlations in a check on real EEG data.
+# patterns with an lkj() prior), 2000 sampler steps (half warm-up) did not
+# always settle the correlations in a check on real EEG data.
 _SIMPLE_CORRELATED = 3
 
 
-def _warn_complex_model(n_correlated: int, iterations: int) -> None:
-    """Warn that the sampler may need more iterations for many correlated components."""
+def _warn_complex_model(n_correlated: int, warmup: int) -> None:
+    """Warn that the sampler may need a longer warm-up for many correlated components."""
     if n_correlated > _SIMPLE_CORRELATED:
         warnings.warn(
-            f"With {n_correlated} correlated components, iterations={iterations} may not "
-            "be enough for the correlations to settle; rerun with iterations=4000 and compare.",
+            f"With {n_correlated} correlated components, warmup={warmup} may not be "
+            "enough for the correlations to settle; rerun with warmup=3000 and compare.",
             stacklevel=3,
         )
 
 
-def _validate_iterations(iterations) -> int:
-    if (
-        isinstance(iterations, bool)
-        or not isinstance(iterations, (int, np.integer))
-        or iterations < 100
-    ):
-        raise ValueError("iterations must be an integer of at least 100.")
-    return int(iterations)
+def _validate_steps(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 100:
+        raise ValueError(f"{name} must be an integer of at least 100.")
+    return int(value)
 
 
 def _validate_bf_method(bf_method: str) -> None:

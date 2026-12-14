@@ -54,7 +54,13 @@ class FitSettings:
     priors: dict[str, LogNormal | LKJ | Constant]
     bf_tests: tuple[str, ...]
     bf_method: str
-    n_steps: int = SAMPLER["n_steps"]
+    warmup: int = SAMPLER["warmup"]
+    iterations: int = SAMPLER["iterations"]
+
+    @property
+    def sampler(self) -> dict[str, int]:
+        """Sampler steps of every fit."""
+        return {"warmup": self.warmup, "iterations": self.iterations}
 
     @property
     def size_classes(self) -> dict[str, str]:
@@ -152,7 +158,7 @@ def fit_bin(
     # The full model's marginal likelihood is needed only by bridge BFs; both give the same draws.
     bridge = settings.bf_method == "bridge" and bool(settings.bf_tests)
     posterior = (integrate_bridge if bridge else sample_posterior)(
-        full, n_steps=settings.n_steps, seed=seed
+        full, **settings.sampler, seed=seed
     )
     draws = posterior.draws
     bf_step = max(1, len(draws) // _BF_DRAWS)
@@ -235,7 +241,7 @@ def _bayes_factors(
             if settings.bf_method == "draws":
                 cache[key] = nested_log_bf(full, draws, model, lq1)
             else:
-                ev = integrate_bridge(model, n_steps=settings.n_steps, seed=bin_seed(seed, key))
+                ev = integrate_bridge(model, **settings.sampler, seed=bin_seed(seed, key))
                 cache[key] = ev.log_ml - evidence.log_ml
         return cache[key]
 
@@ -256,9 +262,7 @@ def _bayes_factors(
                 # From the draws of M01, not of the full model: then only the subject term
                 # is dropped. When the population term is strong, both M01 and M00 lie far
                 # from the full posterior, and their two draws estimates were unreliable.
-                m01_post = sample_posterior(
-                    m01, n_steps=settings.n_steps, seed=bin_seed(seed, f"pop{k}")
-                )
+                m01_post = sample_posterior(m01, **settings.sampler, seed=bin_seed(seed, f"pop{k}"))
                 log_bf = -nested_log_bf(m01, m01_post.draws, m00, m01_post.log_post)
             else:
                 log_bf = log_ml_ratio(f"pop{k}", m01) - log_ml_ratio(f"both{k}", m00)
@@ -280,7 +284,7 @@ def _bayes_factors(
             ok = np.isfinite(lq)  # draws outside the reordered truncation box
             return -nested_log_bf(perm, dp[ok], reduced, lq[ok])
         ev = integrate_bridge(
-            reduced, n_steps=settings.n_steps, seed=bin_seed(seed, f"{key[prefix]}{a}{b}")
+            reduced, **settings.sampler, seed=bin_seed(seed, f"{key[prefix]}{a}{b}")
         )
         return evidence.log_ml - ev.log_ml
 

@@ -282,7 +282,7 @@ def test_individual_bf_from_draws_uses_the_fit_without_the_population_pattern():
     spec = _full_spec(settings, pooled_noise_sd(data[0], Bn, Cn, data[3]))
     m01 = Model(stats, _without(spec, 1, pop=True))
     m00 = Model(stats, _without(spec, 1, pop=True, sub=True))
-    draws01 = posterior_draws(m01, settings.n_steps, bin_seed(1, "pop1"))
+    draws01 = posterior_draws(m01, settings.warmup, settings.iterations, bin_seed(1, "pop1"))
     assert draws["b"] == pytest.approx(-nested_log_bf(m01, draws01, m00))
     for comp in ("a", "b", "c"):
         assert draws[comp] == pytest.approx(bridge[comp], abs=0.3)
@@ -320,7 +320,8 @@ def test_full_model_bridge_runs_only_for_bridge_bfs(monkeypatch):
             priors={"population": lognormal(), "random": lognormal()},
             bf_tests=tests,
             bf_method=method,
-            n_steps=200,
+            warmup=100,
+            iterations=100,
         )
         calls.clear()
         rows = fit_bin(*data, settings=settings, scale=np.ones(2), seed=1)
@@ -340,13 +341,13 @@ def test_full_model_bridge_runs_only_for_bridge_bfs(monkeypatch):
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
-    with pytest.warns(UserWarning, match="iterations=2000 may not be.*iterations=4000"):
-        _warn_complex_model(4, 2000)
+    with pytest.warns(UserWarning, match="warmup=1000 may not be.*warmup=3000"):
+        _warn_complex_model(4, 1000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _warn_correlation_bfs(["population_correlation"], "bridge")
         _warn_correlation_bfs(["population", "random"], "draws")
-        _warn_complex_model(3, 2000)
+        _warn_complex_model(3, 1000)
 
 
 # ---------------------------------------------------------------------------
@@ -571,8 +572,8 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["iterations"] == 2000 and config["sampler"]["n_proposals"] == 5000
-    assert "n_steps" not in config["sampler"]
+    assert config["sampler"]["warmup"] == 1000 and config["sampler"]["iterations"] == 1000
+    assert config["sampler"]["n_proposals"] == 5000 and "warm_up" not in config["sampler"]
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
@@ -608,7 +609,9 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, iterations=1000)
+        pipeline.estimate_subject_slopes(**arguments, iterations=500)
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_subject_slopes(**arguments, warmup=500)
     pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
@@ -629,6 +632,8 @@ def test_subject_slopes_validate_arguments(tmp_path):
         ({"seed": -1}, ValueError, "seed"),
         ({"iterations": 50}, ValueError, "iterations must be an integer"),
         ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
+        ({"warmup": 50}, ValueError, "warmup must be an integer"),
+        ({"warmup": True}, ValueError, "warmup must be an integer"),
     ]
     for arguments, error, message in cases:
         with pytest.raises(error, match=message):
@@ -920,6 +925,8 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
         ({"formula": "a", "bf_tests": ["population_correlation"]}, "two or more components"),
         ({"iterations": 50}, "iterations must be an integer"),
         ({"iterations": 1500.0}, "iterations must be an integer"),
+        ({"warmup": 50}, "warmup must be an integer"),
+        ({"warmup": True}, "warmup must be an integer"),
         (
             {
                 "bf_tests": ["population_correlation"],
@@ -954,12 +961,14 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, iterations=1000)
+        pipeline.estimate_hierarchical_slopes(**arguments, iterations=500)
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_hierarchical_slopes(**arguments, warmup=500)
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
-    assert config["sampler"]["iterations"] == 2000
+    assert config["sampler"]["warmup"] == 1000 and config["sampler"]["iterations"] == 1000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)
@@ -1201,7 +1210,7 @@ def _contrast_data(effect, seed, *, subjects=8, codes=(0.0, 1.0, 2.0, 3.0)):
 
 def test_contrast_fit_recovers_the_effect_and_its_evidence():
     priors = {name: lognormal() for name in ("population", "random", "condition")}
-    arguments = {"priors": priors, "prior_scale": 1.0, "n_steps": 1000, "seed": 0}
+    arguments = {"priors": priors, "prior_scale": 1.0, "warmup": 500, "iterations": 500, "seed": 0}
     large = fit_contrast(*_contrast_data(0.4, seed=1), test="=", **arguments)
     assert large["lo"] < 0.4 < large["hi"] and large["lo"] > 0
     assert large["log_bf"] > 3 and np.isnan(large["probability"])
@@ -1416,21 +1425,23 @@ def test_hypothesis_on_bins_segments_groups_and_formulas(expression_file):
     assert not np.allclose(prior["log_bf"], levels["log_bf"])
 
 
-def test_hypothesis_passes_iterations_to_the_sampler(expression_file, monkeypatch):
+def test_hypothesis_passes_warmup_and_iterations_to_the_sampler(expression_file, monkeypatch):
     dataset, file = expression_file
     pipeline = _expression_pipeline(dataset)
     used = []
     sample = encoding_hypotheses.posterior_sample
 
-    def record(model, n_steps, seed):
-        used.append(n_steps)
-        return sample(model, n_steps, seed)
+    def record(model, warmup, iterations, seed):
+        used.append((warmup, iterations))
+        return sample(model, warmup, iterations, seed)
 
     monkeypatch.setattr(encoding_hypotheses, "posterior_sample", record)
     base = {"name": "h", "component": "a", "hypothesis": "A - B = 0", "file": file}
     pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, progress=False)
-    pipeline.test_hypothesis(**base, segments={"all": (0, 100)}, iterations=400, progress=False)
-    assert used == [2000, 400]
+    pipeline.test_hypothesis(
+        **base, segments={"all": (0, 100)}, warmup=300, iterations=400, progress=False
+    )
+    assert used == [(1000, 1000), (300, 400)]
 
 
 def test_hypothesis_validates_arguments(expression_file, tmp_path):
@@ -1447,6 +1458,8 @@ def test_hypothesis_validates_arguments(expression_file, tmp_path):
         ({"prior": {"component": lognormal()}}, ValueError, "no prior class"),
         ({"iterations": 50}, ValueError, "iterations must be an integer"),
         ({"iterations": 1500.0}, ValueError, "iterations must be an integer"),
+        ({"warmup": 50}, ValueError, "warmup must be an integer"),
+        ({"warmup": True}, ValueError, "warmup must be an integer"),
     ]:
         with pytest.raises(error, match=message):
             pipeline.test_hypothesis(**{**base, **arguments, "progress": False})
