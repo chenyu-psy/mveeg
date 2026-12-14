@@ -110,7 +110,7 @@ draws of `iterations` more (default 1000). Unlike brms's `iter`, `iterations`
 does not include the warm-up. In simulated data with 1–5 components and
 3–15 subjects, 250 warm-up steps gave the same results as 3000; with 1000
 kept draws, interval ends were within about 4% of the interval width of
-long-run values. With more than three components, use more than the
+long-run values. With three or more components, use more than the
 default 1000 iterations (a warning says so): in EEG data with five
 components, 1000 kept draws left an evidence error of 0.27 log units against
 long runs, and 2000 brought it to 0.09. Raise `warmup` when the chains may not

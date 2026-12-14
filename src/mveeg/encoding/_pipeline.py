@@ -689,9 +689,9 @@ def _warn_correlation_bfs(tests: Sequence[str], bf_method: str) -> None:
 # In real EEG data with five components, 1000 kept draws left an evidence error
 # of 0.27 log units against long runs, and 2000 brought it to 0.09.
 def _warn_many_components(n_components: int, iterations: int) -> None:
-    if n_components > 3 and iterations == 1000:
+    if n_components >= 3 and iterations == 1000:
         warnings.warn(
-            "With more than three components, the default of 1000 iterations may not be enough.",
+            "With three or more components, the default of 1000 iterations may not be enough.",
             stacklevel=3,
         )
 

@@ -342,13 +342,13 @@ def test_warnings_for_correlation_bfs_from_draws_and_many_components():
     with pytest.warns(UserWarning, match="bf_method='bridge' for values you report"):
         _warn_correlation_bfs(["random_correlation"], "draws")
     with pytest.warns(UserWarning, match="default of 1000 iterations may not be enough"):
-        _warn_many_components(4, 1000)
+        _warn_many_components(3, 1000)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _warn_correlation_bfs(["population_correlation"], "bridge")
         _warn_correlation_bfs(["population", "random"], "draws")
-        _warn_many_components(3, 1000)
-        _warn_many_components(4, 2000)
+        _warn_many_components(2, 1000)
+        _warn_many_components(3, 2000)
 
 
 # ---------------------------------------------------------------------------
