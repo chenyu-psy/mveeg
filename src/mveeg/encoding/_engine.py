@@ -43,7 +43,8 @@ CORR_BOUND = 4.0
 # Internal integrator settings (recorded in the analysis configuration).
 SAMPLER = {
     "method": "ensemble_differential_evolution_bridge",
-    "n_steps": 1000,
+    "warmup": 500,
+    "iterations": 500,
     "n_proposals": 5000,
 }
 
@@ -565,8 +566,12 @@ def ess_1d(x: np.ndarray) -> float:
     return float(x.size / tau)
 
 
-def _sample(model, rng, n_walkers, n_steps):
-    """Optimizer starts, then the ensemble sampler; returns chain, log posterior, walkers."""
+def _sample(model, rng, n_walkers, warmup, iterations):
+    """Optimizer starts, then the ensemble sampler; returns chain, log posterior, walkers.
+
+    The chain has ``warmup + iterations`` steps; stuck walkers are reset at 1/8,
+    1/4, 1/2 and 3/4 of the warm-up.
+    """
     d = model.dim
     W = n_walkers or max(4 * d, 24)
     W += W % 2
@@ -605,51 +610,64 @@ def _sample(model, rng, n_walkers, n_steps):
     chain, lps = _ensemble_mcmc(
         model.log_post,
         init,
-        n_steps,
+        warmup + iterations,
         rng,
-        reset_at=(n_steps // 16, n_steps // 8, n_steps // 4, 3 * n_steps // 8),
+        reset_at=(warmup // 8, warmup // 4, warmup // 2, 3 * warmup // 4),
     )
     return chain, lps, W
 
 
 def sample_posterior(
-    model, n_walkers: int | None = None, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+    model,
+    n_walkers: int | None = None,
+    warmup: int = SAMPLER["warmup"],
+    iterations: int = SAMPLER["iterations"],
+    seed: int = 0,
 ) -> Posterior:
-    """Posterior draws without the marginal likelihood; the first half of the steps is warm-up.
+    """Posterior draws without the marginal likelihood, from the ``iterations`` steps after warm-up.
 
     The same sampler and random numbers as ``integrate_bridge``, so the same
     seed gives the same draws.
     """
-    return _posterior(model, np.random.default_rng(seed), n_walkers, n_steps)
+    return _posterior(model, np.random.default_rng(seed), n_walkers, warmup, iterations)
 
 
-def _posterior(model, rng, n_walkers, n_steps) -> Posterior:
+def _posterior(model, rng, n_walkers, warmup, iterations) -> Posterior:
     d = model.dim
     if d == 0:
         return Posterior(np.zeros((1, 0)), model.log_post(np.zeros((1, 0))), np.zeros(0), 1)
-    chain, lps, W = _sample(model, rng, n_walkers, n_steps)
-    keep = chain[n_steps // 2 :]
+    chain, lps, W = _sample(model, rng, n_walkers, warmup, iterations)
+    keep = chain[warmup:]
     ess = np.array([ess_1d(keep[..., j]) for j in range(d)])
-    return Posterior(keep.reshape(-1, d), lps[n_steps // 2 :].reshape(-1), ess, W)
+    return Posterior(keep.reshape(-1, d), lps[warmup:].reshape(-1), ess, W)
 
 
-def posterior_draws(model, n_steps: int = SAMPLER["n_steps"], seed: int = 0) -> np.ndarray:
+def posterior_draws(
+    model,
+    warmup: int = SAMPLER["warmup"],
+    iterations: int = SAMPLER["iterations"],
+    seed: int = 0,
+) -> np.ndarray:
     """Draws of ``sample_posterior``."""
-    return sample_posterior(model, n_steps=n_steps, seed=seed).draws
+    return sample_posterior(model, warmup=warmup, iterations=iterations, seed=seed).draws
 
 
 def posterior_sample(
-    model, n_steps: int = SAMPLER["n_steps"], seed: int = 0
+    model,
+    warmup: int = SAMPLER["warmup"],
+    iterations: int = SAMPLER["iterations"],
+    seed: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Draws and effective number of draws of each sampled coordinate of ``sample_posterior``."""
-    post = sample_posterior(model, n_steps=n_steps, seed=seed)
+    post = sample_posterior(model, warmup=warmup, iterations=iterations, seed=seed)
     return post.draws, post.ess
 
 
 def integrate_bridge(
     model,
     n_walkers: int | None = None,
-    n_steps: int = SAMPLER["n_steps"],
+    warmup: int = SAMPLER["warmup"],
+    iterations: int = SAMPLER["iterations"],
     n_prop: int = SAMPLER["n_proposals"],
     seed: int = 0,
 ) -> Evidence:
@@ -662,7 +680,7 @@ def integrate_bridge(
     """
     d = model.dim
     rng = np.random.default_rng(seed)
-    post = _posterior(model, rng, n_walkers, n_steps)
+    post = _posterior(model, rng, n_walkers, warmup, iterations)
     if d == 0:
         return Evidence(**vars(post), log_ml=float(post.log_post[0]), half_split=0.0)
     draws, ess = post.draws, post.ess

@@ -1,4 +1,4 @@
-# Encoding: Bayesian slope analysis
+# Encoding: Bayesian pattern analysis
 
 Encoding asks how coded properties of a trial (for example, how many colors
 and numbers were shown, or the memory load) are expressed in the EEG
@@ -9,9 +9,9 @@ patterns are present.
 
 Two analyses share one model and one formula grammar:
 
-- `estimate_hierarchical_slopes()` pools all subjects in one hierarchical
+- `fit_group()` pools all subjects in one hierarchical
   (multilevel, linear mixed) model. Use it for population-level conclusions.
-- `estimate_subject_slopes()` fits each subject alone. Use it for
+- `fit_subjects()` fits each subject alone. Use it for
   per-participant estimates and analyses, for example to screen
   participants.
 
@@ -42,13 +42,14 @@ pipeline.transform_metadata(
 )
 pipeline.select_trials(qc="final_status", keep=["accepted"], exclude={})
 pipeline.prepare_epochs(crop=(-0.3, 2.2), time_bin=50)
-pipeline.estimate_hierarchical_slopes(
+pipeline.fit_group(
     formula="color + number + load + (color + number + load | subject)",
     prior=None,
     bf_tests=["population", "random", "individual"],
     bf_method="draws",
-    iterations=2000,
-    file="results/slopes.duckdb",
+    warmup=500,
+    iterations=1000,
+    file="results/group.duckdb",
     recompute="changed",
     seed=None,
     n_jobs=4,
@@ -73,7 +74,7 @@ removes requested channels. Each time bin is fitted separately. EEG enters the
 model in µV; neither channels nor codes need to be standardized by the user.
 
 Releases before 0.5.0 had `setup_model()` and `encode()` (ridge or
-orthogonal fits). They are removed in 0.5.0: slopes replace the fits, and
+orthogonal fits). They are removed in 0.5.0: the Bayesian pattern models replace the fits, and
 `estimate_expression()` replaces held-out expression. `setup_cv()` remains and
 configures the cross-validation of expression.
 
@@ -102,20 +103,29 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
-followed by bridge sampling. `iterations` (default 2000, the first half
-warm-up, like `iter` in brms) is the number of sampler iterations of every fit
-in a bin, including the reduced models of `bf_method="bridge"` and the extra
-fits of the `individual` test. `estimate_subject_slopes()`,
-`estimate_hierarchical_slopes()` and `test_hypothesis()` all take it. The
-other settings (5000 bridge proposals, three optimizer starts) are internal,
+followed by bridge sampling. Every fit in a bin, including the reduced models
+of `bf_method="bridge"` and the extra fits of the `individual` test, runs
+`warmup` sampler steps (default 500), which are discarded, then keeps the
+draws of `iterations` more (default 1000). Unlike brms's `iter`, `iterations`
+does not include the warm-up. In simulated data with 1–5 components and
+3–15 subjects, 250 warm-up steps gave the same results as 3000; with 1000
+kept draws, interval ends were within about 4% of the interval width of
+long-run values. With three or more components, use more than the
+default 1000 iterations (a warning says so): in EEG data with five
+components, 1000 kept draws left an evidence error of 0.27 log units against
+long runs, and 2000 brought it to 0.09. Raise `warmup` when the chains may not
+have settled, and `iterations` for more precise summaries.
+`fit_subjects()`, `fit_group()` and
+`test_hypothesis()` all take both. The other settings (5000 bridge proposals, three optimizer starts) are internal,
 and all are recorded in `analysis.config`.
 
 ### Pooling
 
 The two functions differ only in how subjects are combined:
 
-| | `estimate_subject_slopes()` | `estimate_hierarchical_slopes()` |
+| | `fit_subjects()` | `fit_group()` |
 | --- | --- | --- |
+| Model | one model per subject | one joint model of all subjects' trials, not a second-level analysis of subject fits |
 | Pooling | none: each subject alone | partial: subjects inform each other |
 | Population patterns | not estimated | estimated with uncertainty |
 | Population BFs | none | `population`, `random`, `individual`, `random_correlation`, `population_correlation` |
@@ -156,9 +166,9 @@ between people:
 
 Users always write the subject term; there is no default. Leaving it out is
 allowed but assumes every person has exactly the population pattern, which
-overstates the evidence for population patterns when people differ. Random
-slopes may cover a subset of the components but never a term that is not also
-a population term. `(1 | subject)` adds nothing: intercepts are always per
+overstates the evidence for population patterns when people differ. Subject
+deviations may cover a subset of the components but never a term that is not
+also a population term. `(1 | subject)` adds nothing: intercepts are always per
 subject.
 
 With `|`, the deviations of two components may be correlated across people
@@ -167,7 +177,7 @@ With `|`, the deviations of two components may be correlated across people
 force subject estimates to be uncorrelated, but within-person similarity is
 not reported.
 
-`estimate_subject_slopes()` rejects any subject term: it fits each subject
+`fit_subjects()` rejects any subject term: it fits each subject
 alone.
 
 ### Condition term `(1 | column)`
@@ -204,7 +214,7 @@ Rules: codes must be constant within each condition (mveeg names the condition
 otherwise), every subject must use the same codes for the same condition, and
 the term needs more conditions than components plus one. Conditions are never
 inferred from code combinations. Only `subject` and one condition column may
-appear as grouping terms; other grouping terms, slopes inside the condition
+appear as grouping terms; other grouping terms, codes inside the condition
 term, and `||` with a condition column are rejected. Trial-varying codes (for
 example a per-trial covariate) cannot be combined with a condition term in
 this version. Without a condition term they are allowed: the model is then a
@@ -243,17 +253,17 @@ pulls `population` similarity toward 0.
 Pass only the classes you change; omitted classes keep their defaults:
 
 ```python
-pipeline.estimate_hierarchical_slopes(
+pipeline.fit_group(
     formula=formula,
     prior={"population": lognormal(median=1.0, factor=10)},
     bf_tests=["population"],
-    file="results/slopes_prior_median1.duckdb",
+    file="results/group_prior_median1.duckdb",
 )
 ```
 
 Classes the formula does not contain are rejected (for example `random`
-without a subject term). `estimate_subject_slopes()` has the classes
-`component` (slope patterns) and `condition`. Only `lognormal()` for sizes,
+without a subject term). `fit_subjects()` has the classes
+`component` (component patterns) and `condition`. Only `lognormal()` for sizes,
 `lkj()` for correlations and `constant(0)` for `population_correlation` are
 available. Arguments of `lognormal()` are
 keyword-only, because brms's positional arguments mean the log-scale mean and
@@ -314,7 +324,7 @@ against it says the shared pattern describes everyone.
 
 ### Per-subject test
 
-`estimate_subject_slopes(bf_tests=["component"])` gives, for each subject,
+`fit_subjects(bf_tests=["component"])` gives, for each subject,
 component and bin, the BF of that subject's model with versus without the
 component ("does this person show the pattern"), with the condition leftover
 space kept fixed. Summing these log BFs over subjects is not a population BF:
@@ -339,19 +349,10 @@ BFs beyond about ±10 log units are strong evidence with either method, but
 with `"draws"` their exact value is imprecise; use `"bridge"` when exact
 values matter. Only the models the requested tests need are fitted.
 
-Correlation BFs (`random_correlation`, `population_correlation`) need care,
-and both cases below give a warning (the second whatever BFs are requested):
-
-- With `"draws"` they can overstate the evidence for a correlation. In EEG
-  data with 80 subjects and five components, a pair whose bridge log BF was
-  0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
-- With more than three correlated components (deviations with `|`, or
-  population patterns with an `lkj()` prior), `iterations=2000` may not be
-  enough for the correlations to settle. Rerun with `iterations=4000` and
-  compare the correlation intervals and BFs. A single short run cannot show
-  tails the sampler never reached, so no convergence statistic is reported
-  for this. The cutoff comes from a check on simulated and real EEG data, not
-  from a rule.
+Correlation BFs (`random_correlation`, `population_correlation`) from
+`"draws"` can overstate the evidence for a correlation, and give a warning.
+In EEG data with 80 subjects and five components, a pair whose bridge log BF
+was 0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
 
 ## Similarity (hierarchical)
 
@@ -374,7 +375,7 @@ sign at the scalp, not whether two codes share a process:
 
 **Reading `random_correlation`.** Like lme4's random-slope correlation, it is
 a between-person correlation: at each electrode, the correlation across
-people of their deviations from the population slopes of A and of B, pooled
+people of their deviations from the population patterns of A and of B, pooled
 over electrodes. With one electrode it would ask whether people with a
 stronger-than-average effect of A also show a stronger-than-average effect of
 B. With many electrodes it mixes differences between people with topography. If
@@ -388,7 +389,7 @@ toward 0, so its BF is usually weak.
 ## Variance explained (R²)
 
 R² is an effect size reported next to the BFs, not a test. In each posterior
-draw it is the share of the EEG variance that the slope patterns explain,
+draw it is the share of the EEG variance that the component patterns explain,
 explained / (explained + noise), as in brms `bayes_R2()`, in the noise metric
 of sizes and similarity: channel directions are weighted by their noise, so
 the value does not change with the reference or montage. Each subject's own
@@ -400,7 +401,7 @@ code correlations are used, and values are averaged over subjects.
   hierarchical regression). With correlated codes the unique parts do not
   add up to the total, and a component the others largely predict (such as a
   score computed from hit and false-alarm rates that are also components)
-  can have a clear slope but little unique R². It
+  can have a clear pattern but little unique R². It
   is computed from the full fit; in simulations it was within 0.05
   percentage points on average (at most 0.24) of refitting without the
   component.
@@ -427,11 +428,11 @@ it was at most 0.03%), so read it with its interval and the BFs.
 
 ## The two functions
 
-`estimate_hierarchical_slopes()` estimates population patterns, subject
+`fit_group()` estimates population patterns, subject
 patterns and deviations with partial pooling, and gives every population BF.
 **Use it for population-level conclusions.**
 
-`estimate_subject_slopes()` fits each subject with the same model, prior and
+`fit_subjects()` fits each subject with the same model, prior and
 grammar (without a subject term) and saves subject-level results only. Use it
 to screen participants (partial pooling in the hierarchical fit can hide a
 participant who lacks the shared pattern) and for per-participant analyses
@@ -474,7 +475,7 @@ pipeline.estimate_expression(
 ```
 
 In each fold, the subject's patterns (same formula as
-`estimate_subject_slopes()`) are fitted to the other folds' trials in every
+`fit_subjects()`) are fitted to the other folds' trials in every
 bin with a flat pattern prior: the posterior-mean pattern `b` is the
 least-squares pattern, and `S` is the posterior-mean channel covariance. They
 give each held-out trial `y` the score
@@ -541,7 +542,7 @@ example `"COLOR - NUMBER > 0"`. Names that are not plain identifiers, such as
   because each subject's overall score level carries no information; or
 - with `formula`, terms of a regression of the condition means on
   condition-level columns (conditions weighted equally), for example
-  `formula="color_count"` and `"color_count = 0"` for the slope on color
+  `formula="color_count"` and `"color_count = 0"` for the effect of color
   count.
 
 `by` repeats the test within each level of one or more columns, and
@@ -569,10 +570,10 @@ expression = subject intercept + (effect + subject deviation) x contrast
 ```
 
 `effect` is the hypothesis's value, for example the difference COLOR - NUMBER
-or the color-count slope, in units of trial noise. Subject deviations let
+or the color-count effect, in units of trial noise. Subject deviations let
 people differ in the effect; the condition term (with three or more
 conditions) absorbs condition differences the hypothesis does not describe.
-Unequal trial counts are handled at the trial level. As in the slopes, each
+Unequal trial counts are handled at the trial level. As in the pattern models, each
 subject is in their own noise units.
 
 **Results.** One row per bin (`time`) or segment (`segment`) and `by` level
@@ -595,12 +596,12 @@ Each subject's scores are on their own patterns, so subjects need not share a
 topography; the effect is the average of their condition differences, which
 must agree in direction.
 
-Test hypotheses only where the slopes show the pattern (for example, the
-`individual` BF of `estimate_hierarchical_slopes()`); elsewhere the scores are
+Test hypotheses only where the pattern models show the pattern (for example, the
+`individual` BF of `fit_group()`); elsewhere the scores are
 noise.
 
 **Priors.** The classes are `population` (the effect), `random` (SD of the
-subject deviations) and `condition`, with the defaults of the slopes, in µV
+subject deviations) and `condition`, with the defaults of the pattern models, in µV
 per SD of the contrast code. They are converted to the score scale in every
 bin with the subjects' channel noise SDs (`channel_noise_subjects`). Small
 effects are pulled toward 0, so near 0 the intervals are somewhat narrower
@@ -608,7 +609,7 @@ than a t interval across subjects.
 
 ## Execution, recompute and seeds
 
-`estimate_subject_slopes()` saves subjects one at a time, each in one
+`fit_subjects()` saves subjects one at a time, each in one
 transaction, with the same rules as decoding:
 
 - `recompute="never"` (default) reuses complete subjects and fits missing or
@@ -621,7 +622,7 @@ transaction, with the same rules as decoding:
 `subjects`, without partial rows, and stops the run. `estimate_expression()`
 follows the same rules; changing `setup_cv()` changes its settings.
 
-`estimate_hierarchical_slopes()` treats the fit as one unit, reused or
+`fit_group()` treats the fit as one unit, reused or
 refitted whole and written in one transaction: if anything fails, nothing is
 written. `recompute="changed"` (default) reuses the saved result when the
 settings and every subject's data are unchanged, and refits everything when
@@ -631,9 +632,9 @@ keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
 parallel.
 
 For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
-`bf_method`, `iterations`, `condition`, CV, `generalization`, trial selection, epoch
-preparation or seed) raise an error unless
-`recompute="all"` or another file is used. With `seed=None`, the first run
+`bf_method`, `warmup`, `iterations`, `condition`, CV, `generalization`, trial
+selection, epoch preparation or seed) raise an error unless `recompute="all"`
+or another file is used. With `seed=None`, the first run
 draws a seed and stores it; later compatible runs reuse it.
 
 ## DuckDB tables
@@ -660,9 +661,10 @@ Supporting tables (all files):
 - `channels(channel, x, y)`
 - `time_bins(time, start, end)` in milliseconds
 - `priors(class, distribution, median, factor, eta)`, one row per prior class;
-  `median` in µV per code SD (slope files only; expression uses no prior)
+  `median` in µV per code SD (`fit_subjects()` and `fit_group()` files only;
+  expression uses no prior)
 
-Hierarchical file (`estimate_hierarchical_slopes()`):
+Group file (`fit_group()`):
 
 | Table | Columns |
 | --- | --- |
@@ -676,7 +678,7 @@ Hierarchical file (`estimate_hierarchical_slopes()`):
 | `noise_scales_subjects` | subject_index, time, scale |
 | `diagnostics_population` | time, parameter, effective_draws |
 
-Subject file (`estimate_subject_slopes()`):
+Subject file (`fit_subjects()`):
 
 | Table | Columns |
 | --- | --- |

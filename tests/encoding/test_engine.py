@@ -485,9 +485,10 @@ def test_saved_log_posterior_equals_recomputation():
     st = _two_codes(1, S=3, d=0.5, c=0.0, rho=0.3)
     spec = ModelSpec((True, True), (True, True), False, False, corr_sub=True, corr_pop=True)
     model = Model(st, spec)
-    ev = integrate_bridge(model, n_steps=200, seed=1)
+    ev = integrate_bridge(model, warmup=100, iterations=150, seed=1)
     np.testing.assert_array_equal(ev.log_post, model.log_post(ev.draws))
-    post = sample_posterior(model, n_steps=200, seed=1)
+    post = sample_posterior(model, warmup=100, iterations=150, seed=1)
+    assert len(post.draws) == 150 * post.n_walkers  # only the steps after warm-up are kept
     np.testing.assert_array_equal(post.log_post, model.log_post(post.draws))
     # Sampling without the bridge step gives the same draws as integrate_bridge.
     np.testing.assert_array_equal(post.draws, ev.draws)

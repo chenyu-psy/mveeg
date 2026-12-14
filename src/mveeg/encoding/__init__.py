@@ -1,4 +1,4 @@
-"""Bayesian multivariate slope analysis of EEG (encoding models)."""
+"""Bayesian multivariate pattern analysis of EEG (encoding models)."""
 
 from ._pipeline import EncodingPipeline, init_pipeline
 from ._priors import constant, lkj, lognormal
