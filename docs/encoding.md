@@ -12,8 +12,8 @@ Two analyses share one model and one formula grammar:
 - `estimate_hierarchical_slopes()` pools all subjects in one hierarchical
   (multilevel, linear mixed) model. Use it for population-level conclusions.
 - `estimate_subject_slopes()` fits each subject alone. Use it for
-  per-participant estimates, for example to screen participants or for
-  individual-level analyses.
+  per-participant estimates and analyses, for example to screen
+  participants.
 
 Pattern expression builds on the subject model:
 
@@ -308,7 +308,7 @@ show patterns that do not share a direction or topography, so the average
 cancels out. There is no overall BF: M11 vs M00 equals `population +
 individual` on the log scale.
 
-**`random` is the individual-differences question.** Evidence for `random`
+**`random` asks whether people differ.** Evidence for `random`
 says that people's patterns differ more than trial noise explains. Evidence
 against it says the shared pattern describes everyone.
 
@@ -358,9 +358,9 @@ and both cases below give a warning (the second whatever BFs are requested):
 **Consistency** (`consistency_population`, components with subject
 deviations) is the share of a person's pattern energy that the population
 pattern explains, in the noise metric: 1 means everyone shows the population
-pattern, 0 means patterns are individual. It is reported with a 95% interval
-for every component and bin, without a cut-off; when neither a shared nor an
-individual pattern is present the interval covers most of 0-1 and is
+pattern, 0 means no part of the patterns is shared. It is reported with a 95%
+interval for every component and bin, without a cut-off; when people show no
+pattern, shared or not, the interval covers most of 0-1 and is
 uninformative.
 
 **Similarity** (`similarity_population`) compares two components'
@@ -386,7 +386,7 @@ a between-person correlation: at each electrode, the correlation across
 people of their deviations from the population slopes of A and of B, pooled
 over electrodes. With one electrode it would ask whether people with a
 stronger-than-average effect of A also show a stronger-than-average effect of
-B. With many electrodes it mixes individual differences with topography. If
+B. With many electrodes it mixes differences between people with topography. If
 people differ only in overall strength (a person shows both patterns 20% more
 strongly), their deviations are 0.2 times each population pattern; when the
 two population patterns have opposite signs at the same electrodes, the
@@ -403,8 +403,8 @@ patterns and deviations with partial pooling, and gives every population BF.
 `estimate_subject_slopes()` fits each subject with the same model, prior and
 grammar (without a subject term) and saves subject-level results only. Use it
 to screen participants (partial pooling in the hierarchical fit can hide a
-participant who lacks the shared pattern), for individual-level analyses, and
-for per-participant BFs. Its limits:
+participant who lacks the shared pattern) and for per-participant analyses
+and BFs. Its limits:
 
 - no population patterns, population BFs, consistency or similarity;
 - weak patterns are shrunk toward 0 by each subject's prior, so an average of

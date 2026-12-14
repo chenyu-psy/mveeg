@@ -702,8 +702,8 @@ def consistency(model: Model, draws: np.ndarray, k: int) -> np.ndarray:
 
     C = E[beta' Sigma^-1 beta] / (E[beta' Sigma^-1 beta] + p h_k), with beta the
     population pattern of slope k and h_k the variance of subject deviations.
-    When neither a shared nor an individual pattern is present, C reflects its
-    prior and the interval covers most of 0-1.
+    When subjects show no pattern, shared or not, C reflects its prior and the
+    interval covers most of 0-1.
     """
     mom = model.solve(draws, moments=True)
     pa = list(model.a).index(k)
