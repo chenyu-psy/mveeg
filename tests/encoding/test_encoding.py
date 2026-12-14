@@ -515,7 +515,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["n_steps"] == 1000 and config["sampler"]["n_proposals"] == 5000
+    assert config["sampler"]["n_steps"] == 2000 and config["sampler"]["n_proposals"] == 5000
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
@@ -550,6 +550,8 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
         pipeline.estimate_subject_slopes(**{**arguments, "formula": "a"})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
+    with pytest.raises(ValueError, match="incompatible analysis settings"):
+        pipeline.estimate_subject_slopes(**arguments, n_steps=1000)
     pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
@@ -568,6 +570,8 @@ def test_subject_slopes_validate_arguments(tmp_path):
         ({"recompute": "sometimes"}, ValueError, "recompute"),
         ({"prior": {"random": lognormal()}}, ValueError, "no prior class"),
         ({"seed": -1}, ValueError, "seed"),
+        ({"n_steps": 50}, ValueError, "n_steps must be an integer"),
+        ({"n_steps": 1500.0}, ValueError, "n_steps must be an integer"),
     ]
     for arguments, error, message in cases:
         with pytest.raises(error, match=message):

@@ -106,6 +106,7 @@ class EncodingPipeline(ModelPipeline):
         prior: Mapping[str, object] | None = None,
         bf_tests: Sequence[str] | None = None,
         bf_method: str = "draws",
+        n_steps: int = 2000,
         file: str | Path,
         recompute: str = "never",
         seed: int | None = None,
@@ -121,7 +122,8 @@ class EncodingPipeline(ModelPipeline):
         ``bf_tests=["component"]`` adds, per subject, component and bin, the
         log BF of the model with versus without that component ("does this
         person show the pattern"). Results are per subject only: population
-        conclusions come from ``estimate_hierarchical_slopes()``.
+        conclusions come from ``estimate_hierarchical_slopes()``. ``n_steps``
+        is the number of sampler steps per fit, the first half warm-up.
 
         Subjects are saved one at a time. ``recompute`` is ``"never"`` (reuse
         complete subjects), ``"changed"`` (also refit subjects whose input
@@ -136,13 +138,16 @@ class EncodingPipeline(ModelPipeline):
         )
         tests = _validate_bf_tests(bf_tests, {"component"}, "estimate_subject_slopes")
         _validate_bf_method(bf_method)
+        n_steps = _validate_n_steps(n_steps)
         n_jobs = resolve_n_jobs(n_jobs)
         progress = bool(progress)
 
         path = result_path(file)
         existing = read_analysis(path, recompute=recompute)
         seed = resolve_seed(seed, existing)
-        config = self._slope_config("subject_slopes", parsed, priors, tests, bf_method, seed)
+        config = self._slope_config(
+            "subject_slopes", parsed, priors, tests, bf_method, seed, n_steps=n_steps
+        )
         analysis_fingerprint, reset = check_analysis_settings(path, existing, config, recompute)
         initialize_subject_store(
             path,
@@ -167,6 +172,7 @@ class EncodingPipeline(ModelPipeline):
             priors=priors,
             bf_tests=tests,
             bf_method=bf_method,
+            n_steps=n_steps,
         )
         save_subjects(
             path,
@@ -591,9 +597,7 @@ class EncodingPipeline(ModelPipeline):
     def _base_config(self, analysis: str, seed: int) -> dict:
         return {**self._common_config(), "analysis": analysis, "seed": seed}
 
-    def _slope_config(
-        self, analysis, parsed, priors, tests, bf_method, seed, n_steps=SAMPLER["n_steps"]
-    ) -> dict:
+    def _slope_config(self, analysis, parsed, priors, tests, bf_method, seed, *, n_steps) -> dict:
         config = self._base_config(analysis, seed)
         config.update(
             {

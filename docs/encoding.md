@@ -102,14 +102,13 @@ EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 Patterns, deviations and the channel covariance are integrated analytically;
 only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
-followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
-(default 2000, the first half warm-up) is the number of sampler steps of every
-fit in a bin, including the reduced models of `bf_method="bridge"` and the
-extra fits of the `individual` test; it plays the
-role of `iter` in brms. `test_hypothesis()` also takes `n_steps` (default
-2000); subject fits use 1000 steps. The other settings (5000
-bridge proposals, three optimizer starts) are internal, and all are recorded in
-`analysis.config`.
+followed by bridge sampling. `n_steps` (default 2000, the first half warm-up)
+is the number of sampler steps of every fit in a bin, including the reduced
+models of `bf_method="bridge"` and the extra fits of the `individual` test; it
+plays the role of `iter` in brms. `estimate_subject_slopes()`,
+`estimate_hierarchical_slopes()` and `test_hypothesis()` all take it. The
+other settings (5000 bridge proposals, three optimizer starts) are internal,
+and all are recorded in `analysis.config`.
 
 ### Pooling
 
@@ -695,7 +694,8 @@ Details:
   `effective_draws` is the effective number of posterior draws;
   `half_split` is the absolute difference between the full model's bridge
   estimates from the two halves of the draws (log units), the same for every
-  parameter of a fit.
+  parameter of a fit. If `effective_draws` is low, rerun with a larger
+  `n_steps`.
 - **Design diagnostics.** Rank and condition number of the intercept plus
   components, trial counts of interaction cells (warning below 20), and the
   condition-level condition number with a condition term.
