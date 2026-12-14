@@ -572,7 +572,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         "component": {"distribution": "lognormal", "median": 0.5, "factor": 10.0},
         "condition": {"distribution": "lognormal", "median": 1.0, "factor": 5.0},
     }
-    assert config["sampler"]["warmup"] == 1000 and config["sampler"]["iterations"] == 1000
+    assert config["sampler"]["warmup"] == 500 and config["sampler"]["iterations"] == 1000
     assert config["sampler"]["n_proposals"] == 5000 and "warm_up" not in config["sampler"]
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
@@ -611,7 +611,7 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_subject_slopes(**arguments, iterations=500)
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, warmup=500)
+        pipeline.estimate_subject_slopes(**arguments, warmup=600)
     pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
@@ -963,12 +963,12 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible analysis settings"):
         pipeline.estimate_hierarchical_slopes(**arguments, iterations=500)
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, warmup=500)
+        pipeline.estimate_hierarchical_slopes(**arguments, warmup=600)
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
         )
-    assert config["sampler"]["warmup"] == 1000 and config["sampler"]["iterations"] == 1000
+    assert config["sampler"]["warmup"] == 500 and config["sampler"]["iterations"] == 1000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
     pipeline.estimate_hierarchical_slopes(**arguments)
@@ -1441,7 +1441,7 @@ def test_hypothesis_passes_warmup_and_iterations_to_the_sampler(expression_file,
     pipeline.test_hypothesis(
         **base, segments={"all": (0, 100)}, warmup=300, iterations=400, progress=False
     )
-    assert used == [(1000, 1000), (300, 400)]
+    assert used == [(500, 1000), (300, 400)]
 
 
 def test_hypothesis_validates_arguments(expression_file, tmp_path):
