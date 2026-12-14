@@ -409,6 +409,7 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
     expected = {
         "patterns_subjects",
         "sizes_subjects",
+        "r2_subjects",
         "bayes_factors_subjects",
         "diagnostics_subjects",
         "design_diagnostics",
@@ -438,6 +439,12 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
         ).fetchall()
         # 6 µV patterns against 2 µV noise: decisive evidence for both components.
         assert [c for c, _ in bf] == ["a", "b"] and all(v > 5 for _, v in bf)
+        r2 = connection.execute(
+            "SELECT measure, component, mean, lo, hi FROM r2_subjects WHERE time = 25 "
+            "ORDER BY measure, component NULLS FIRST"
+        ).fetchall()
+        assert [(m, c) for m, c, *_ in r2] == [("total", None), ("unique", "a"), ("unique", "b")]
+        assert all(0 <= lo <= mean <= hi <= 1 for *_, mean, lo, hi in r2)
         patterns = connection.execute(
             "SELECT predictor, channel, mean FROM patterns_subjects WHERE time = 25"
         ).df()
@@ -675,6 +682,7 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
         "deviations_subjects",
         "sizes_population",
         "consistency_population",
+        "r2_population",
         "similarity_population",
         "bayes_factors_population",
         "noise_scales_subjects",
@@ -731,6 +739,20 @@ def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
             "SELECT time, EXP(AVG(LN(scale))) FROM noise_scales_subjects GROUP BY time"
         ).fetchall()
         assert all(value == pytest.approx(1.0) for _, value in noise)
+        r2 = connection.execute(
+            "SELECT level, measure, component, mean FROM r2_population WHERE time = 25 "
+            "ORDER BY level, measure, component NULLS FIRST"
+        ).fetchall()
+        assert [row[:3] for row in r2] == [
+            ("individual", "total", None),
+            ("individual", "unique", "a"),
+            ("individual", "unique", "b"),
+            ("population", "total", None),
+            ("population", "unique", "a"),
+            ("population", "unique", "b"),
+        ]
+        # A person's own pattern explains at least what the shared pattern explains.
+        assert r2[0][3] >= r2[3][3] > 0
         assert connection.execute(
             "SELECT class, eta FROM priors WHERE distribution = 'lkj' ORDER BY class"
         ).fetchall() == [("population_correlation", 3.0), ("random_correlation", 2.0)]

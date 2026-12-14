@@ -388,6 +388,43 @@ correlation is negative although the strengths go together. Read it with
 `population` similarity. With few subjects (5-20) its LKJ prior pulls it
 toward 0, so its BF is usually weak.
 
+## Variance explained (R²)
+
+R² is an effect size reported next to the BFs, not a test. In each posterior
+draw it is the share of the EEG variance that the slope patterns explain,
+explained / (explained + noise), as in brms `bayes_R2()`, in the noise metric
+of sizes and similarity: channel directions are weighted by their noise, so
+the value does not change with the reference or montage. Each subject's own
+code correlations are used, and values are averaged over subjects.
+
+- `total`: what all components explain together.
+- `unique`: what one component explains beyond the others, the drop in R²
+  when it is removed and the others take over what they can (ΔR² in
+  hierarchical regression). With correlated codes the unique parts do not
+  add up to the total, and a component the others largely predict (such as a
+  score computed from hit and false-alarm rates that are also components)
+  can have a clear slope but little unique R². It
+  is computed from the full fit; in simulations it was within 0.05
+  percentage points on average (at most 0.24) of refitting without the
+  component.
+
+The hierarchical file has two levels (`r2_population`, column `level`):
+`population` is the share of a person's EEG variance that the population
+pattern explains, and `individual` the share that a person's own pattern
+(population plus deviation) explains, averaged over persons with the
+estimated deviation variance; it matches the `individual` size. The subject
+file has each subject's own value (`r2_subjects`). A condition term
+`(1 | condition)` is not counted in R²; its variance stays in the
+denominator, as it would in the noise without the term.
+
+Single-trial R² is small because most of a trial's EEG is activity unrelated
+to the task: in a 12-subject working-memory dataset the individual R² of three
+components was 0.3–0.7% after stimulus onset. The same effect explains much
+more of averaged data: with single-trial R² r and t trials per average, about
+r / (r + (1 − r) / t), so 0.7% becomes about 41% of the variance of
+100-trial averages. R² from draws is never exactly 0 (before stimulus onset
+it was at most 0.03%), so read it with its interval and the BFs.
+
 ## The two functions
 
 `estimate_hierarchical_slopes()` estimates population patterns, subject
@@ -628,6 +665,7 @@ Hierarchical file (`estimate_hierarchical_slopes()`):
 | `deviations_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
 | `sizes_population` | time, predictor, class, mean, lo, hi |
 | `consistency_population` | time, component, mean, lo, hi |
+| `r2_population` | time, level, measure, component, mean, lo, hi |
 | `similarity_population` | time, component_a, component_b, measure, mean, lo, hi |
 | `bayes_factors_population` | time, test, component, component_b, log_bf |
 | `noise_scales_subjects` | subject_index, time, scale |
@@ -639,6 +677,7 @@ Subject file (`estimate_subject_slopes()`):
 | --- | --- |
 | `patterns_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
 | `sizes_subjects` | subject_index, time, predictor, class, mean, lo, hi |
+| `r2_subjects` | subject_index, time, measure, component, mean, lo, hi |
 | `bayes_factors_subjects` | subject_index, time, test, component, log_bf |
 | `diagnostics_subjects` | subject_index, time, parameter, effective_draws, half_split |
 | `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
@@ -678,6 +717,9 @@ Details:
   posterior draw as `sqrt(population² + random²)`. It matches the
   `individual` BF, as `population` matches the `population` BF. Sizes are
   never negative, so their intervals do not test an effect; the BFs do.
+- **R².** Proportions (0–1). `measure` is `total` (empty `component`) or
+  `unique`; `level` is `population` or `individual`. Without subject terms
+  the two levels are equal.
 - **Similarity.** `measure` is `population`, `within_person` or
   `random_correlation`; the last two only with `|`.
 - **BFs.** `test` is a requested test name; `component_b` is set only for

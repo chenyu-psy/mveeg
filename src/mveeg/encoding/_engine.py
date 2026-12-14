@@ -775,6 +775,60 @@ def within_similarity(
     return sim, R[:, 0, 1]
 
 
+def variance_explained(
+    model: Model, draws: np.ndarray, code_cov: np.ndarray, rng
+) -> dict[str, np.ndarray]:
+    """Draws of R² (noise metric) of the population and individual slope patterns.
+
+    Per hyperparameter draw, one draw of Sigma^-1 ~ Wishart(Q^-1, n_eff) and of the
+    population rows given it; Gram matrices are inner products in the metric
+    Sigma^-1, so the residual variance of a person is p. Subject deviations enter
+    through their expectation over persons, E[d_i' Sigma^-1 d_j] = p H_ij (as in
+    ``within_similarity``). With ``code_cov`` (S, m, m) = A_s / n_s, subject s's
+    explained variance of a set of columns is sum_ij G_ij C_s,ij, and component k
+    alone explains G_kk / (C_s^-1)_kk: the drop in explained variance when k is
+    removed and the other columns take over what they can (exact in least
+    squares). The denominator is everything the person's pattern explains, slopes
+    and condition columns, plus p. Values are averaged over subjects.
+
+    Returns {"population": (n, K + 1), "individual": (n, K + 1)}, columns total R²
+    of the slopes then the unique R² of each slope. Without subject terms both
+    levels are the same.
+    """
+    K, p, m = model.stats.K, model.p, model.m
+    n_eff = model.stats.n_eff
+    mom = model.solve(draws, moments=True)
+    n = len(draws)
+    # Bartlett: Sigma^-1 = M M', M = chol(Q^-1) T. Then u = beta M has
+    # u u' = beta Sigma^-1 beta', and the row noise of beta becomes white.
+    Lq = np.linalg.cholesky(np.linalg.inv(mom["quad"]))
+    T = np.tril(rng.normal(size=(n, p, p)), -1)
+    T[:, np.arange(p), np.arange(p)] = np.sqrt(rng.chisquare(n_eff - np.arange(p), size=(n, p)))
+    M = Lq @ T
+    Lv = np.linalg.cholesky(mom["var_pop"])
+    u = mom["mu_pop"] @ M + Lv @ rng.normal(size=mom["mu_pop"].shape)
+    G = np.zeros((n, m, m))
+    G[:, model.a[:, None], model.a[None]] = u @ u.transpose(0, 2, 1)
+    Gi = G.copy()
+    if len(model.b):
+        sd = np.sqrt(np.exp(draws[:, model.bh]))
+        R = np.broadcast_to(np.eye(len(model.b)), (n, len(model.b), len(model.b))).copy()
+        if len(model.cs_idx):
+            ws = model.corr_chol(draws)
+            ms = model.n_sub_slope
+            R[:, :ms, :ms] = ws @ ws.transpose(0, 2, 1)
+        Gi[:, model.b[:, None], model.b[None]] += p * sd[:, :, None] * sd[:, None, :] * R
+    C = np.asarray(code_cov)
+    c_alone = 1 / np.diagonal(np.linalg.inv(C), axis1=1, axis2=2)[:, :K]  # (S, K)
+    total = np.einsum("nij,sij->ns", Gi, C) + p
+    out = {}
+    for level, Gl in (("population", G), ("individual", Gi)):
+        slopes = np.einsum("nij,sij->ns", Gl[:, :K, :K], C[:, :K, :K])
+        alone = np.diagonal(Gl, axis1=1, axis2=2)[:, None, :K] * c_alone[None]
+        out[level] = np.column_stack([(slopes / total).mean(1), (alone / total[..., None]).mean(1)])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Design and noise scaling
 

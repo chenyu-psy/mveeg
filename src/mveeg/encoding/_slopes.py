@@ -30,6 +30,7 @@ from ._engine import (
     pooled_noise_sd,
     posterior_draws,
     residual_basis,
+    variance_explained,
 )
 from ._engine import consistency as consistency_draws
 from ._engine import within_similarity as within_draws
@@ -160,6 +161,7 @@ def fit_bin(
     rows["diagnostics"] = _diagnostics(full, evidence, settings)
     patterns = _patterns(full, summary_draws, settings, scale, sigma, seed)
     rows.update(patterns)
+    rows["r2"] = _r2(full, summary_draws, settings, A / np.asarray(n)[:, None, None], seed)
     if settings.level == "hierarchical":
         rows["consistency"] = _consistency(full, summary_draws, settings)
         rows["similarity"] = _similarity(full, summary_draws, settings, seed)
@@ -515,6 +517,30 @@ def _pattern_rows(summary, unit, names) -> list[dict]:
 def _interval_row(values) -> dict[str, float]:
     lo, hi = np.percentile(values, _INTERVAL)
     return {"mean": float(np.mean(values)), "lo": float(lo), "hi": float(hi)}
+
+
+def _r2(full: Model, draws, settings: FitSettings, code_cov, seed: int) -> list[dict]:
+    """Total R² of the slopes and unique R² of each component, noise metric.
+
+    Hierarchical fits report the population and the individual level (a
+    person's own pattern, averaged over persons); a subject fit reports its
+    subject's pattern.
+    """
+
+    rng = np.random.default_rng(bin_seed(seed, "r2"))
+    parts = [
+        variance_explained(full, chunk, code_cov, rng)
+        for chunk in np.array_split(draws, max(1, len(draws) // _CHUNK))
+    ]
+    levels = ("population", "individual") if settings.level == "hierarchical" else ("population",)
+    rows = []
+    for level in levels:
+        values = np.concatenate([part[level] for part in parts])
+        names = [("total", None)] + [("unique", comp) for comp in settings.components]
+        for j, (measure, comp) in enumerate(names):
+            row = {"measure": measure, "component": comp, **_interval_row(values[:, j])}
+            rows.append({"level": level, **row} if settings.level == "hierarchical" else row)
+    return rows
 
 
 def _consistency(full: Model, draws, settings: FitSettings) -> list[dict]:

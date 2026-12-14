@@ -25,7 +25,7 @@ from .._results.store import (
     write_subject_transaction,
 )
 
-RESULT_SCHEMA_VERSION = 2
+RESULT_SCHEMA_VERSION = 3
 ANALYSIS_COLUMNS = (
     "schema_version",
     "mveeg_version",
@@ -44,12 +44,14 @@ RESULT_COLUMNS = {
     "deviations_subjects": ("subject_index", *_PATTERN),
     "sizes_population": ("time", "predictor", "class", "mean", "lo", "hi"),
     "consistency_population": ("time", "component", "mean", "lo", "hi"),
+    "r2_population": ("time", "level", "measure", "component", "mean", "lo", "hi"),
     "similarity_population": ("time", "component_a", "component_b", "measure", "mean", "lo", "hi"),
     "bayes_factors_population": ("time", "test", "component", "component_b", "log_bf"),
     "noise_scales_subjects": ("subject_index", "time", "scale"),
     "diagnostics_population": ("time", "parameter", "effective_draws", "half_split"),
     # Subject file
     "sizes_subjects": ("subject_index", "time", "predictor", "class", "mean", "lo", "hi"),
+    "r2_subjects": ("subject_index", "time", "measure", "component", "mean", "lo", "hi"),
     "bayes_factors_subjects": ("subject_index", "time", "test", "component", "log_bf"),
     "diagnostics_subjects": ("subject_index", "time", "parameter", "effective_draws", "half_split"),
     "design_diagnostics": (
@@ -78,6 +80,7 @@ SUBJECT_TABLES = (
     "trials",
     "patterns_subjects",
     "sizes_subjects",
+    "r2_subjects",
     "bayes_factors_subjects",
     "diagnostics_subjects",
     "design_diagnostics",

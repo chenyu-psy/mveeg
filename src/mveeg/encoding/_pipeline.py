@@ -757,8 +757,9 @@ def _frame(rows, key, times, subjects, channels=None, *, subject=None) -> pd.Dat
                 record["channel"] = channels[record["channel"]]
             records.append(record)
     frame = pd.DataFrame.from_records(records)
-    if "component_b" in frame:
-        frame["component_b"] = frame["component_b"].astype("string")
+    for column in ("component_b", "component"):
+        if column in frame and frame[column].isna().any():
+            frame[column] = frame[column].astype("string")
     return frame
 
 
@@ -770,6 +771,7 @@ def _hierarchical_tables(rows, times, subjects, channels: pd.DataFrame) -> dict[
         "deviations_subjects": "deviations_subjects",
         "sizes_population": "sizes",
         "consistency_population": "consistency",
+        "r2_population": "r2",
         "similarity_population": "similarity",
         "bayes_factors_population": "bayes_factors",
         "noise_scales_subjects": "noise_scales",
@@ -837,6 +839,7 @@ def _subject_job(pipeline, subject: str, formula: Formula, settings, seed: int) 
         tables = {
             "patterns_subjects": _frame(rows, "patterns_subjects", times, [subject], channels),
             "sizes_subjects": _frame(rows, "sizes", times, [subject], subject=subject),
+            "r2_subjects": _frame(rows, "r2", times, [subject], subject=subject),
             "diagnostics_subjects": _frame(rows, "diagnostics", times, [subject], subject=subject),
             "design_diagnostics": diagnostics,
         }
