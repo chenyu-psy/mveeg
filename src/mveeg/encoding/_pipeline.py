@@ -404,14 +404,21 @@ class EncodingPipeline(ModelPipeline):
             return None
         fingerprints, subjects = selection
 
-        self._score_subjects(
+        save_subjects(
             path,
             subjects,
             fingerprints,
-            parsed=parsed,
-            condition=condition,
-            cv=cv,
-            generalization=generalization,
+            job=partial(
+                _expression_job,
+                self,
+                formula=parsed,
+                condition=condition,
+                cv=cv,
+                generalization=bool(generalization),
+            ),
+            write=write_subject,
+            label="Expression",
+            subject_tables=EXPRESSION_SUBJECT_TABLES,
             n_jobs=n_jobs,
             progress=progress,
         )
@@ -556,41 +563,6 @@ class EncodingPipeline(ModelPipeline):
             columns=[*columns, "log_bf", "probability", "effective_draws", "half_split"],
         )
         return frame.astype({unit: "int64" if unit == "time" else "string"})
-
-    def _score_subjects(
-        self,
-        path: Path,
-        subjects: list[str],
-        fingerprints: dict[str, str],
-        *,
-        parsed: Formula,
-        condition: str,
-        cv: dict,
-        generalization: bool,
-        n_jobs: int,
-        progress: bool,
-    ) -> None:
-        """Score each subject in ``subjects`` and save it in its own transaction."""
-
-        job = partial(
-            _expression_job,
-            self,
-            formula=parsed,
-            condition=condition,
-            cv=cv,
-            generalization=bool(generalization),
-        )
-        save_subjects(
-            path,
-            subjects,
-            fingerprints,
-            job=job,
-            write=write_subject,
-            label="Expression",
-            subject_tables=EXPRESSION_SUBJECT_TABLES,
-            n_jobs=n_jobs,
-            progress=progress,
-        )
 
     def _base_config(self, analysis: str, seed: int) -> dict:
         return {**self._common_config(), "analysis": analysis, "seed": seed}

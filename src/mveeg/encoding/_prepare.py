@@ -420,7 +420,7 @@ def check_component_identifiability(codes: np.ndarray, names: list[str], *, cont
 def design_diagnostics(
     subject: str, design: SubjectDesign, metadata: pd.DataFrame, formula: Formula
 ) -> pd.DataFrame:
-    """Rank, conditioning, and interaction-cell checks of one subject's design."""
+    """Conditioning and interaction-cell checks of one subject's design."""
 
     rows = []
 
@@ -437,9 +437,8 @@ def design_diagnostics(
             }
         )
 
+    # Aliased (rank-deficient) codes already raised in build_design().
     block = np.column_stack([np.ones(len(design.codes)), design.codes])
-    rank = np.linalg.matrix_rank(block)
-    add("component_rank", rank, block.shape[1], rank < block.shape[1])
     cond = np.linalg.cond(block)
     add("component_condition_number", cond, 1e8, cond > 1e8)
     for interaction in formula.interactions:

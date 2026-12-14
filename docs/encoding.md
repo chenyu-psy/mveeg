@@ -698,7 +698,7 @@ Details:
   (for example `population[color]`, `random_correlation[color,number]`).
   `effective_draws` is the effective number of posterior draws. If it is
   low, rerun with a larger `iterations`.
-- **Design diagnostics.** Rank and condition number of the intercept plus
+- **Design diagnostics.** Condition number of the intercept plus
   components, trial counts of interaction cells (warning below 20), and the
   condition-level condition number with a condition term.
 
