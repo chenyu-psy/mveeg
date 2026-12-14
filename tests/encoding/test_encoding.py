@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import warnings
+from dataclasses import replace
 
 import duckdb
 import mne
@@ -15,7 +16,15 @@ import mveeg.encoding._pipeline as encoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
 from mveeg._results.store import subject_state, table_exists
 from mveeg.encoding import EncodingPipeline, constant, init_pipeline, lkj, lognormal
-from mveeg.encoding._engine import residual_basis
+from mveeg.encoding._engine import (
+    BinStats,
+    Model,
+    nested_log_bf,
+    normalize,
+    pooled_noise_sd,
+    posterior_draws,
+    residual_basis,
+)
 from mveeg.encoding._expression import (
     assign_folds,
     expression_filters,
@@ -29,6 +38,8 @@ from mveeg.encoding._priors import LKJ, Constant, LogNormal, resolve_priors
 from mveeg.encoding._slopes import (
     FitSettings,
     _full_spec,
+    _without,
+    bin_seed,
     design_transform,
     fit_bin,
     subject_statistics,
@@ -223,6 +234,57 @@ def test_correlation_bfs_for_every_pair_of_three_components():
     for test in ("random_correlation", "population_correlation"):
         assert {k[1:] for k in pairs if k[0] == test} == {("a", "b"), ("a", "c"), ("b", "c")}
     assert pairs["population_correlation", "b", "c"] > 2
+
+
+def test_individual_bf_from_draws_uses_the_fit_without_the_population_pattern():
+    rng = np.random.default_rng(3)
+    S, n, p = 3, 200, 8
+    codes = np.linalg.cholesky(np.array([[1, 0.8, 0.4], [0.8, 1, 0.6], [0.4, 0.6, 1]]))
+    beta = 0.1 * rng.normal(size=(3, p))
+    A, B, C = [], [], []
+    for _ in range(S):
+        x = rng.normal(size=(n, 3)) @ codes.T
+        x = (x - x.mean(0)) / x.std(0)
+        y = x @ (beta + 0.1 * rng.normal(size=(3, p))) + rng.normal(size=(n, p))
+        y = y - y.mean(0)
+        A.append(x.T @ x)
+        B.append(x.T @ y)
+        C.append(y.T @ y)
+    data = (np.stack(A), np.stack(B), np.stack(C), np.full(S, n))
+    priors = {
+        "population": lognormal(),
+        "random": lognormal(),
+        "random_correlation": lkj(),
+        "population_correlation": lkj(),
+    }
+    settings = FitSettings(
+        level="hierarchical",
+        components=("a", "b", "c"),
+        random=("a", "b", "c"),
+        correlated=True,
+        condition=None,
+        priors=priors,
+        bf_tests=("individual",),
+        bf_method="draws",
+    )
+
+    def individual(method):
+        method_settings = replace(settings, bf_method=method)
+        rows = fit_bin(*data, settings=method_settings, scale=np.ones(3), seed=1)["bayes_factors"]
+        return {r["component"]: r["log_bf"] for r in rows}
+
+    draws, bridge = individual("draws"), individual("bridge")
+    # One extra fit per component (M01); only the subject term is dropped from its draws.
+    Bn, Cn, _ = normalize(*data)
+    stats = BinStats(data[0], Bn, Cn.sum(0), int((data[3] - 1).sum()), 3)
+    spec = _full_spec(settings, pooled_noise_sd(data[0], Bn, Cn, data[3]))
+    m01 = Model(stats, _without(spec, 1, pop=True))
+    m00 = Model(stats, _without(spec, 1, pop=True, sub=True))
+    draws01 = posterior_draws(m01, settings.n_steps, bin_seed(1, "pop1"))
+    assert draws["b"] == pytest.approx(-nested_log_bf(m01, draws01, m00))
+    for comp in ("a", "b", "c"):
+        assert draws[comp] == pytest.approx(bridge[comp], abs=0.3)
+    assert 2 < bridge["b"] < 10  # a moderate BF, where errors can change a conclusion
 
 
 def test_warnings_for_correlation_bfs_from_draws_and_many_correlated_components():

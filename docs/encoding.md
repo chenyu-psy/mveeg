@@ -104,7 +104,8 @@ only the sizes of the patterns (and the correlations of deviations) are
 sampled. The sampler is an ensemble MCMC (differential-evolution moves)
 followed by bridge sampling. `n_steps` of `estimate_hierarchical_slopes()`
 (default 2000, the first half warm-up) is the number of sampler steps of every
-fit in a bin, including the reduced models of `bf_method="bridge"`; it plays the
+fit in a bin, including the reduced models of `bf_method="bridge"` and the
+extra fits of the `individual` test; it plays the
 role of `iter` in brms. Subject fits use 1000 steps. The other settings (5000
 bridge proposals, three optimizer starts) are internal, and all are recorded in
 `analysis.config`.
@@ -305,7 +306,7 @@ average person shows the pattern; `individual` asks whether people show
 patterns at all. A strong `individual` with a weak `population` means people
 show patterns that do not share a direction or topography, so the average
 cancels out. There is no overall BF: M11 vs M00 equals `population +
-individual` on the log scale, computed from the same estimates.
+individual` on the log scale.
 
 **`random` is the individual-differences question.** Evidence for `random`
 says that people's patterns differ more than trial noise explains. Evidence
@@ -321,9 +322,14 @@ it tests whether every subject shows some pattern.
 
 ### `bf_method`
 
-- `"draws"` (default) fits only the full model and computes every requested
-  BF from its posterior draws. Against the exact method, errors were below
-  0.4 log units where |log BF| < 5.
+- `"draws"` (default) computes every requested BF from the full model's
+  posterior draws, except `individual`, which needs one extra fit per
+  component (the model without that component's population pattern) and
+  comes from its draws. In simulations with one to three components and 3 or
+  15 subjects, where |log BF| < 4.6 (BF between 1/100 and 100), errors
+  against the exact method averaged about 0.1 log units, and draws and the
+  exact method put a BF on different sides of 1/10, 1/3, 3 or 10 only when
+  it was within a few tenths of that cut-off.
 - `"bridge"` fits each reduced model with bridge sampling (for
   `random_correlation` and `population_correlation`, the model with that
   correlation fixed at 0). It is
