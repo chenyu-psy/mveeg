@@ -1,4 +1,4 @@
-"""Researcher-facing encoding configuration and Bayesian slope and expression orchestration."""
+"""Researcher-facing encoding configuration and Bayesian pattern and expression orchestration."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ class EncodingPipeline(ModelPipeline):
         }
         return self
 
-    def estimate_subject_slopes(
+    def fit_subjects(
         self,
         *,
         formula: str,
@@ -111,16 +111,16 @@ class EncodingPipeline(ModelPipeline):
         n_jobs: int = 1,
         progress: bool = True,
     ) -> None:
-        """Fit the Bayesian slope model to each subject alone and save per-subject results.
+        """Fit the Bayesian pattern model to each subject alone and save per-subject results.
 
         Each subject and time bin is fitted separately (no pooling), with the
-        same model and formula grammar as ``estimate_hierarchical_slopes()``
+        same model and formula grammar as ``fit_group()``
         but without ``(... | subject)``; ``(1 | column)`` is optional. Prior
-        classes are ``"component"`` (slope pattern sizes) and ``"condition"``.
+        classes are ``"component"`` (component pattern sizes) and ``"condition"``.
         ``bf_tests=["component"]`` adds, per subject, component and bin, the
         log BF of the model with versus without that component ("does this
         person show the pattern"). Results are per subject only: population
-        conclusions come from ``estimate_hierarchical_slopes()``.
+        conclusions come from ``fit_group()``.
         Each fit runs ``warmup`` sampler steps, then keeps the draws of
         ``iterations`` more.
 
@@ -133,9 +133,9 @@ class EncodingPipeline(ModelPipeline):
         parsed = parse_formula(formula, hierarchical=False)
         _validate_recompute(recompute, pooled=None)
         priors = resolve_priors(
-            prior, classes=_subject_prior_classes(parsed), function="estimate_subject_slopes"
+            prior, classes=_subject_prior_classes(parsed), function="fit_subjects"
         )
-        tests = _validate_bf_tests(bf_tests, {"component"}, "estimate_subject_slopes")
+        tests = _validate_bf_tests(bf_tests, {"component"}, "fit_subjects")
         _validate_bf_method(bf_method)
         warmup = _validate_steps(warmup, "warmup")
         iterations = _validate_steps(iterations, "iterations")
@@ -181,14 +181,14 @@ class EncodingPipeline(ModelPipeline):
             fingerprints,
             job=partial(_subject_job, self, formula=parsed, settings=settings, seed=seed),
             write=write_subject,
-            label="Subject slopes",
+            label="Subject fits",
             subject_tables=SUBJECT_TABLES,
             n_jobs=n_jobs,
             progress=progress,
         )
         return None
 
-    def estimate_hierarchical_slopes(
+    def fit_group(
         self,
         *,
         formula: str,
@@ -203,7 +203,10 @@ class EncodingPipeline(ModelPipeline):
         n_jobs: int = 1,
         progress: bool = True,
     ) -> None:
-        """Fit the hierarchical Bayesian slope model to all subjects and save the result.
+        """Fit the hierarchical Bayesian pattern model to all subjects and save the result.
+
+        It fits one joint model of all subjects' trials, not a second-level
+        analysis of subject fits.
 
         The formula carries the hierarchy: ``(terms | subject)`` adds
         correlated subject deviations, ``(terms || subject)`` independent
@@ -227,7 +230,7 @@ class EncodingPipeline(ModelPipeline):
         """
 
         self._refresh_dataset()
-        _validate_recompute(recompute, pooled="estimate_hierarchical_slopes")
+        _validate_recompute(recompute, pooled="fit_group")
         parsed = parse_formula(formula, hierarchical=True)
         correlated = parsed.correlated and len(parsed.random) > 1
         classes = {"population": LogNormal}
@@ -239,11 +242,11 @@ class EncodingPipeline(ModelPipeline):
             classes["random_correlation"] = LKJ
         if len(parsed.components) > 1:
             classes["population_correlation"] = (LKJ, Constant)
-        priors = resolve_priors(prior, classes=classes, function="estimate_hierarchical_slopes")
+        priors = resolve_priors(prior, classes=classes, function="fit_group")
         tests = _validate_bf_tests(
             bf_tests,
             {"population", "random", "individual", "random_correlation", "population_correlation"},
-            "estimate_hierarchical_slopes",
+            "fit_group",
         )
         if "population_correlation" in tests:
             if isinstance(priors.get("population_correlation", Constant(0.0)), Constant):
@@ -325,7 +328,7 @@ class EncodingPipeline(ModelPipeline):
             tqdm(
                 Parallel(n_jobs=n_jobs, return_as="generator")(jobs),
                 total=len(times),
-                desc="Hierarchical slopes",
+                desc="Group fit",
                 disable=not progress,
             )
         )
@@ -360,22 +363,22 @@ class EncodingPipeline(ModelPipeline):
         n_jobs: int = 1,
         progress: bool = True,
     ) -> None:
-        """Score every trial on its subject's slope patterns, cross-validated.
+        """Score every trial on its subject's patterns, cross-validated.
 
         In each fold of ``setup_cv()``, the subject's patterns (same formula
-        as ``estimate_subject_slopes()``) are fitted to the training trials of
+        as ``fit_subjects()``) are fitted to the training trials of
         every bin with a flat pattern prior, so they are the least-squares
         patterns. Each held-out trial ``y`` scores ``(y - m)' inv(S) b /
         sqrt(b' inv(S) b)`` per component, with ``m`` the training mean and
         ``b`` and ``S`` the fold's posterior-mean pattern and channel
         covariance, so scores are in units of the subject's trial noise (SD
-        about 1). The slope priors are not used: with correlated codes they
+        about 1). The pattern-model priors are not used: with correlated codes they
         would mix the patterns.
         ``condition`` names the column whose values stratify the folds and,
         with ``generalization=True``, group the train x test time scores.
 
         Subjects are saved one at a time; ``recompute`` is ``"never"``,
-        ``"changed"`` or ``"all"`` as in ``estimate_subject_slopes()``.
+        ``"changed"`` or ``"all"`` as in ``fit_subjects()``.
         Hypotheses on the scores are tested with ``test_hypothesis()``.
         """
 
@@ -471,7 +474,7 @@ class EncodingPipeline(ModelPipeline):
         steps, then keeps the draws of ``iterations`` more.
         Prior classes are
         ``"population"``, ``"random"`` and ``"condition"``, in µV per code SD
-        as for the slopes and converted per bin with the subjects' channel
+        as for the pattern models and converted per bin with the subjects' channel
         noise SDs.
         """
 
@@ -961,7 +964,7 @@ def _pool_subjects(pipeline, subjects, formula: str, parsed: Formula, progress: 
             trials.append(prepared["trials"])
         except Exception as error:
             raise RuntimeError(
-                f"Hierarchical slopes preparation failed for subject {subject}: {error}"
+                f"Group fit preparation failed for subject {subject}: {error}"
             ) from error
     check_component_identifiability(
         np.vstack(codes), list(parsed.components), context="the pooled trials"

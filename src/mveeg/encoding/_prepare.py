@@ -1,4 +1,4 @@
-"""Formula grammar, trial selection, and per-subject slope designs."""
+"""Formula grammar, trial selection, and per-subject designs."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def parse_formula(
                 if not hierarchical:
                     raise ValueError(
                         f"{term!r}: subject deviations belong to "
-                        "estimate_hierarchical_slopes(). estimate_subject_slopes() fits "
+                        "fit_group(). fit_subjects() fits "
                         "each subject alone, so its formula has no (... | subject) term."
                     )
                 if random is not None:
@@ -98,7 +98,7 @@ def parse_formula(
             if lhs.strip() != "1" or bar != "|":
                 raise ValueError(
                     f"{term!r}: a condition term must be written (1 | {group}); "
-                    "condition patterns have no slopes and no '||' form."
+                    "a condition term takes no codes and no '||' form."
                 )
             if condition is not None:
                 raise ValueError(
@@ -125,7 +125,7 @@ def parse_formula(
     if extra:
         raise ValueError(
             f"Subject deviations {extra} need the same terms outside the "
-            "(... | subject) term: random slopes must be a subset of the components."
+            "(... | subject) term: deviations must cover a subset of the components."
         )
     return Formula(
         text=text,

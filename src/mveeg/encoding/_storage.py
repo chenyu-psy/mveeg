@@ -198,7 +198,7 @@ def _write_support(connection, predictors, channels, time_bins) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Hierarchical file (estimate_hierarchical_slopes)
+# Group file (fit_group)
 
 
 def write_hierarchical(

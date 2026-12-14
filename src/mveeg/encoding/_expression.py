@@ -10,7 +10,7 @@ posterior mean under the Jeffreys prior. They give one filter per component,
 and each held-out trial ``y`` scores ``(y - training mean)' w``. Trial noise
 then has SD about 1: scores are in units of the subject's trial noise.
 
-The slope model's size priors are not used. A filter does not change when its
+The pattern model's size priors are not used. A filter does not change when its
 pattern is scaled, so a size prior could change it only by mixing the
 patterns of correlated codes (the posterior mean is
 ``(X'X + diag(1/g))^-1 X'X`` times least squares), which biases expression of
@@ -66,7 +66,7 @@ def score_subject(
     ``fold_seed`` seeds the fold assignment;
     ``training`` marks trials that enter fitting; ``codes`` (n_train, K),
     ``condition_labels`` and ``conditions`` describe the training trials as
-    in ``estimate_subject_slopes()``. Returns the fold of every trial, the
+    in ``fit_subjects()``. Returns the fold of every trial, the
     scores (n, K, T), the subject's channel noise SD per bin (µV, RMS over
     channels), and with ``generalization`` the per-condition sums of scores
     over train x test time.

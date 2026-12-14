@@ -1,4 +1,4 @@
-"""Encoding pipeline: formula grammar, priors, slope fits, expression, and DuckDB contract."""
+"""Encoding pipeline: formula grammar, priors, pattern fits, expression, and DuckDB contract."""
 
 from __future__ import annotations
 
@@ -502,15 +502,15 @@ def test_pipeline_is_lazy_and_chains_preparation(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# estimate_subject_slopes
+# fit_subjects
 
 
-def test_subject_slopes_write_the_documented_tables(tmp_path):
+def test_fit_subjects_write_the_documented_tables(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001"])
     file = tmp_path / "subject.duckdb"
     pipeline = _pipeline(dataset)
     assert (
-        pipeline.estimate_subject_slopes(
+        pipeline.fit_subjects(
             formula="a + b + (1 | condition)",
             prior={"condition": lognormal(median=1.0, factor=5)},
             bf_tests=["component"],
@@ -578,27 +578,27 @@ def test_subject_slopes_write_the_documented_tables(tmp_path):
     assert config["bf_tests"] == ["component"] and config["bf_method"] == "draws"
 
 
-def test_subject_slopes_without_bf_tests_have_no_bf_table(tmp_path):
+def test_fit_subjects_without_bf_tests_have_no_bf_table(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001"])
     file = tmp_path / "subject.duckdb"
-    _pipeline(dataset).estimate_subject_slopes(formula="a + b", file=file, progress=False)
+    _pipeline(dataset).fit_subjects(formula="a + b", file=file, progress=False)
     assert "bayes_factors_subjects" not in _tables(file)
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute("SELECT class FROM priors").fetchall() == [("component",)]
 
 
-def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
+def test_fit_subjects_add_subjects_and_reject_setting_changes(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001"])
     file = tmp_path / "subject.duckdb"
     pipeline = _pipeline(dataset)
     arguments = {"formula": "a + b", "file": file, "progress": False}
-    pipeline.estimate_subject_slopes(**arguments)
+    pipeline.fit_subjects(**arguments)
     query = "SELECT * FROM patterns_subjects WHERE subject_index='001' ORDER BY ALL"
     with duckdb.connect(str(file), read_only=True) as connection:
         original = connection.execute(query).df()
 
     _build_dataset(dataset, ["002"], reused=["001"])
-    pipeline.estimate_subject_slopes(**arguments)
+    pipeline.fit_subjects(**arguments)
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
             "SELECT subject_index, status FROM subjects ORDER BY subject_index"
@@ -606,25 +606,25 @@ def test_subject_slopes_add_subjects_and_reject_setting_changes(tmp_path):
         pd.testing.assert_frame_equal(original, connection.execute(query).df())
 
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**{**arguments, "formula": "a"})
+        pipeline.fit_subjects(**{**arguments, "formula": "a"})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, prior={"component": lognormal(median=1)})
+        pipeline.fit_subjects(**arguments, prior={"component": lognormal(median=1)})
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, iterations=500)
+        pipeline.fit_subjects(**arguments, iterations=500)
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_subject_slopes(**arguments, warmup=600)
-    pipeline.estimate_subject_slopes(**{**arguments, "formula": "a", "recompute": "all"})
+        pipeline.fit_subjects(**arguments, warmup=600)
+    pipeline.fit_subjects(**{**arguments, "formula": "a", "recompute": "all"})
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute(
             "SELECT DISTINCT predictor FROM patterns_subjects"
         ).fetchall() == [("a",)]
 
 
-def test_subject_slopes_validate_arguments(tmp_path):
+def test_fit_subjects_validate_arguments(tmp_path):
     pipeline = _pipeline(_build_dataset(tmp_path / "dataset", ["001"]))
     file = tmp_path / "x.duckdb"
     cases = [
-        ({"formula": "a + (a | subject)"}, ValueError, "estimate_hierarchical_slopes"),
+        ({"formula": "a + (a | subject)"}, ValueError, "fit_group"),
         ({"bf_tests": ["population"]}, ValueError, "no bf_tests"),
         ({"bf_tests": "component"}, TypeError, "list"),
         ({"bf_method": "sddr"}, ValueError, "bf_method"),
@@ -638,7 +638,7 @@ def test_subject_slopes_validate_arguments(tmp_path):
     ]
     for arguments, error, message in cases:
         with pytest.raises(error, match=message):
-            pipeline.estimate_subject_slopes(
+            pipeline.fit_subjects(
                 **{"formula": "a + b", "file": file, "progress": False, **arguments}
             )
 
@@ -647,7 +647,7 @@ def test_failed_subject_has_no_partial_result_rows(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001"])
     file = tmp_path / "failed.duckdb"
     with pytest.raises(RuntimeError, match="preparation failed for subject 001"):
-        _pipeline(dataset).estimate_subject_slopes(formula="a + missing", file=file, progress=False)
+        _pipeline(dataset).fit_subjects(formula="a + missing", file=file, progress=False)
     with duckdb.connect(str(file), read_only=True) as connection:
         status, reason = connection.execute("SELECT status, reason FROM subjects").fetchone()
     assert status == "failed" and "missing" in reason
@@ -662,7 +662,7 @@ def test_failed_subject_has_no_partial_result_rows(tmp_path):
         ("write_subject", "result persistence", "synthetic persistence failure"),
     ],
 )
-def test_subject_slopes_stop_after_first_failure(tmp_path, monkeypatch, function, phase, reason):
+def test_fit_subjects_stop_after_first_failure(tmp_path, monkeypatch, function, phase, reason):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
     file = tmp_path / "subject.duckdb"
     # fit_bin has no subject argument; jobs run in order, so use the last prepared subject.
@@ -683,7 +683,7 @@ def test_subject_slopes_stop_after_first_failure(tmp_path, monkeypatch, function
 
     monkeypatch.setattr(encoding_pipeline, function, fail_for_002)
     with pytest.raises(RuntimeError, match=f"{phase} failed for subject 002: {reason}"):
-        _pipeline(dataset).estimate_subject_slopes(formula="a + b", file=file, progress=False)
+        _pipeline(dataset).fit_subjects(formula="a + b", file=file, progress=False)
     assert subject_state(file)["001"][0] == "complete"
     assert subject_state(file)["002"][0] == "failed"
     assert "003" not in subject_state(file)
@@ -695,7 +695,7 @@ def test_subject_exclusions_obey_recompute(tmp_path, monkeypatch, recompute):
     pipeline = _pipeline(dataset)
     file = tmp_path / "subject.duckdb"
     arguments = {"formula": "a + b", "file": file, "progress": False}
-    pipeline.estimate_subject_slopes(**arguments)
+    pipeline.fit_subjects(**arguments)
     before = subject_state(file)
     open_pipeline(dataset).select_subjects(exclude={"001": "poor signal"})
     original = encoding_pipeline._prepare_subject
@@ -706,7 +706,7 @@ def test_subject_exclusions_obey_recompute(tmp_path, monkeypatch, recompute):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(encoding_pipeline, "_prepare_subject", prepare_included)
-    pipeline.estimate_subject_slopes(**arguments, recompute=recompute)
+    pipeline.fit_subjects(**arguments, recompute=recompute)
     expected = ["001", "002"] if recompute == "never" else ["002"]
     assert sorted(subject_state(file)) == expected
     if recompute == "never":
@@ -751,11 +751,11 @@ def test_dataset_list_is_fit_as_one_cohort(tmp_path):
     file = tmp_path / "subject.duckdb"
     arguments = {"formula": "a + b", "file": file, "progress": False}
     pipeline = _pipeline([first, second])
-    pipeline.estimate_subject_slopes(**arguments)
+    pipeline.fit_subjects(**arguments)
     assert sorted(subject_state(file)) == ["001", "002"]
 
     (second / "subject_selection.tsv").unlink()
-    _pipeline([first, second]).estimate_subject_slopes(**arguments)
+    _pipeline([first, second]).fit_subjects(**arguments)
     assert sorted(subject_state(file)) == ["001", "002", "003"]
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(connection.execute("SELECT config FROM analysis").fetchone()[0])
@@ -777,15 +777,15 @@ def test_dataset_list_requires_one_cohort_contract(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# estimate_hierarchical_slopes
+# fit_group
 
 
-def test_hierarchical_slopes_write_the_documented_tables(tmp_path):
+def test_fit_group_write_the_documented_tables(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002", "003"])
     file = tmp_path / "hierarchical.duckdb"
     pipeline = _pipeline(dataset)
     with pytest.warns(UserWarning, match="bf_method='draws'"):
-        pipeline.estimate_hierarchical_slopes(
+        pipeline.fit_group(
             formula="a + b + (a + b | subject) + (1 | condition)",
             prior={"random_correlation": lkj(2), "population_correlation": lkj(3)},
             bf_tests=[
@@ -894,13 +894,13 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
     pipeline = _pipeline(dataset)
     file = tmp_path / "population.duckdb"
-    pipeline.estimate_hierarchical_slopes(
+    pipeline.fit_group(
         formula="a + b", bf_tests=["population"], bf_method="bridge", file=file, progress=False
     )
     tables = _tables(file)
     assert "deviations_subjects" not in tables
     file = tmp_path / "independent.duckdb"
-    pipeline.estimate_hierarchical_slopes(
+    pipeline.fit_group(
         formula="a + b + (a || subject)", bf_tests=["random"], file=file, progress=False
     )
     with duckdb.connect(str(file), read_only=True) as connection:
@@ -912,7 +912,7 @@ def test_hierarchical_population_only_and_independent_deviations(tmp_path):
         ).fetchall() == [("a",)]
 
 
-def test_hierarchical_slopes_validate_arguments(tmp_path):
+def test_fit_group_validate_arguments(tmp_path):
     pipeline = _pipeline(_build_dataset(tmp_path / "dataset", ["001"]))
     file = tmp_path / "x.duckdb"
     cases = [
@@ -938,9 +938,7 @@ def test_hierarchical_slopes_validate_arguments(tmp_path):
     ]
     for arguments, message in cases:
         with pytest.raises(ValueError, match=message):
-            pipeline.estimate_hierarchical_slopes(
-                **{"formula": "a + b", "file": file, "progress": False, **arguments}
-            )
+            pipeline.fit_group(**{"formula": "a + b", "file": file, "progress": False, **arguments})
 
 
 def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
@@ -948,7 +946,7 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     pipeline = _pipeline(dataset)
     file = tmp_path / "hierarchical.duckdb"
     arguments = {"formula": "a + b + (a | subject)", "file": file, "progress": False}
-    pipeline.estimate_hierarchical_slopes(**arguments)
+    pipeline.fit_group(**arguments)
     with duckdb.connect(str(file), read_only=True) as connection:
         seed = connection.execute("SELECT seed FROM analysis").fetchone()
 
@@ -957,14 +955,14 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(encoding_pipeline, "_prepare_subject", no_load)
-        pipeline.estimate_hierarchical_slopes(**arguments)
+        pipeline.fit_group(**arguments)
 
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, bf_tests=["population"])
+        pipeline.fit_group(**arguments, bf_tests=["population"])
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, iterations=500)
+        pipeline.fit_group(**arguments, iterations=500)
     with pytest.raises(ValueError, match="incompatible analysis settings"):
-        pipeline.estimate_hierarchical_slopes(**arguments, warmup=600)
+        pipeline.fit_group(**arguments, warmup=600)
     with duckdb.connect(str(file), read_only=True) as connection:
         config = json.loads(
             connection.execute("SELECT config::VARCHAR FROM analysis").fetchone()[0]
@@ -972,7 +970,7 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
     assert config["sampler"]["warmup"] == 500 and config["sampler"]["iterations"] == 1000
 
     _build_dataset(dataset, ["003"], reused=["001", "002"])
-    pipeline.estimate_hierarchical_slopes(**arguments)
+    pipeline.fit_group(**arguments)
     with duckdb.connect(str(file), read_only=True) as connection:
         assert connection.execute("SELECT seed FROM analysis").fetchone() == seed
         assert (
@@ -983,7 +981,7 @@ def test_hierarchical_recompute_reuses_and_refits_whole(tmp_path, monkeypatch):
         )
 
     open_pipeline(dataset).select_subjects(exclude={"003": "poor signal"})
-    pipeline.estimate_hierarchical_slopes(**arguments)
+    pipeline.fit_group(**arguments)
     assert sorted(subject_state(file)) == ["001", "002"]
 
 
@@ -992,7 +990,7 @@ def test_hierarchical_failure_writes_nothing(tmp_path, monkeypatch):
     pipeline = _pipeline(dataset)
     file = tmp_path / "hierarchical.duckdb"
     with pytest.raises(RuntimeError, match="preparation failed for subject 001"):
-        pipeline.estimate_hierarchical_slopes(formula="a + missing", file=file, progress=False)
+        pipeline.fit_group(formula="a + missing", file=file, progress=False)
     assert not file.exists()
 
     def fail(*args, **kwargs):
@@ -1000,7 +998,7 @@ def test_hierarchical_failure_writes_nothing(tmp_path, monkeypatch):
 
     monkeypatch.setattr(encoding_pipeline, "fit_bin", fail)
     with pytest.raises(ValueError, match="synthetic model failure"):
-        pipeline.estimate_hierarchical_slopes(formula="a + b", file=file, progress=False)
+        pipeline.fit_group(formula="a + b", file=file, progress=False)
     assert not file.exists()
 
 
@@ -1016,7 +1014,7 @@ def test_hierarchical_condition_codes_must_match_between_subjects(tmp_path):
     )
     pipeline.prepare_epochs(crop=None)
     with pytest.raises(RuntimeError, match="every subject needs the same codes"):
-        pipeline.estimate_hierarchical_slopes(
+        pipeline.fit_group(
             formula="a + b + (1 | condition)", file=tmp_path / "x.duckdb", progress=False
         )
 
@@ -1082,7 +1080,7 @@ def _correlated_code_subject(rng, cosine, size=0.2, n=500, p=28, replicates=5):
 
 @pytest.mark.parametrize("cosine", [0.0, -0.4])
 def test_expression_of_correlated_codes_does_not_mix_their_patterns(cosine):
-    # Codes correlated 0.4 with weak patterns, where the slope model's size priors
+    # Codes correlated 0.4 with weak patterns, where the pattern model's size priors
     # mixed them: here the m pattern then expressed omega at +0.041 with orthogonal
     # patterns, and a true overlap of -0.4 gave a ratio of -0.02 instead of -0.33.
     rng = np.random.default_rng(17)
@@ -1465,6 +1463,6 @@ def test_hypothesis_validates_arguments(expression_file, tmp_path):
         with pytest.raises(error, match=message):
             pipeline.test_hypothesis(**{**base, **arguments, "progress": False})
     slopes = tmp_path / "slopes.duckdb"
-    pipeline.estimate_subject_slopes(formula="a + b", file=slopes, progress=False)
+    pipeline.fit_subjects(formula="a + b", file=slopes, progress=False)
     with pytest.raises(ValueError, match="not a result of estimate_expression"):
         pipeline.test_hypothesis(**{**base, "file": slopes, "progress": False})
