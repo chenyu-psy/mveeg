@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from scipy.linalg import block_diag
@@ -12,6 +14,7 @@ from mveeg.encoding._engine import (
     FixedCorr,
     Model,
     ModelSpec,
+    _logdet_pd,
     integrate_bridge,
     lkj_betas,
     nested_log_bf,
@@ -72,6 +75,18 @@ def _grid_ml(model, axes):
         [model.log_post(c) for c in np.array_split(grid, max(1, len(grid) // 20000))]
     )
     return logsumexp(lp) + sum(np.log(a[1] - a[0]) for a in axes)
+
+
+def test_log_determinant_by_cholesky():
+    rng = np.random.default_rng(0)
+    z = rng.normal(size=(6, 200, 40))
+    a = z.transpose(0, 2, 1) @ z
+    assert np.allclose(_logdet_pd(a), np.log(np.linalg.eigvalsh(a)).sum(-1), rtol=0, atol=1e-9)
+    a[2] = -a[2]  # not positive definite: NaN for that matrix only
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = _logdet_pd(a)
+    assert np.isnan(out[2]) and np.isfinite(np.delete(out, 2)).all()
 
 
 def test_univariate_bayes_factor_matches_zellner_closed_form():

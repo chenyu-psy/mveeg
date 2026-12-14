@@ -150,6 +150,27 @@ def lkj_betas(n: int, eta: float) -> list[float]:
     return [eta + (n - 2 - j) / 2 for i in range(1, n) for j in range(i)]
 
 
+def _logdet_pd(a: np.ndarray) -> np.ndarray:
+    """Log determinants of a stack of symmetric matrices; NaN where one is not positive definite.
+
+    Cholesky rather than ``slogdet``: the matrices are positive definite, Cholesky
+    is cheaper, and batched ``slogdet`` on Apple Accelerate raises spurious
+    floating-point warnings.
+    """
+    try:
+        chol = np.linalg.cholesky(a)
+    except np.linalg.LinAlgError:
+        # One failure fails the whole batch; redo matrix by matrix.
+        out = np.full(a.shape[:-2], np.nan)
+        for index in np.ndindex(out.shape):
+            try:
+                out[index] = 2 * np.log(np.diagonal(np.linalg.cholesky(a[index]))).sum()
+            except np.linalg.LinAlgError:
+                pass
+        return out
+    return 2 * np.log(np.diagonal(chol, axis1=-2, axis2=-1)).sum(-1)
+
+
 class Model:
     """Marginal likelihood p(y | log variances) for one spec and one time bin."""
 
@@ -283,9 +304,9 @@ class Model:
             logdet_v += 2 * np.log(np.diagonal(Lp, axis1=1, axis2=2)).sum(1)
             mu = np.linalg.solve(P, q)  # (n, na, p) population posterior mean
             quad -= q.transpose(0, 2, 1) @ mu
-        sign, logdet_q = np.linalg.slogdet(quad)
+        logdet_q = _logdet_pd(quad)
         ll = self.const - p / 2 * logdet_v - self.stats.n_eff / 2 * logdet_q
-        ll = np.where(sign > 0, ll, -np.inf)
+        ll = np.where(np.isfinite(logdet_q), ll, -np.inf)
         if not moments:
             return ll
         out = {"ll": ll, "quad": quad}
