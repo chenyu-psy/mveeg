@@ -11,7 +11,7 @@ from mveeg import prep
 from mveeg._dataset.manifest import load_subject_epochs_and_metadata, read_trial_schema
 from mveeg._dataset.metadata import assign_metadata_variables
 from mveeg._dataset.trials import read_trial_table, write_trial_table
-from mveeg._provenance import fingerprint, jsonable
+from mveeg._provenance import fingerprint, fingerprint_files, jsonable
 
 
 def test_assign_metadata_variables_builds_columns_in_order():
@@ -191,3 +191,23 @@ def _write_dataset(tmp_path: Path) -> Path:
     manifest["artifacts_path"] = artifacts_path.relative_to(root).as_posix()
     manifest.to_csv(manifest_path, sep="\t", index=False)
     return root
+
+
+def test_file_fingerprint_follows_symlinked_subject_folders(tmp_path):
+    stored = tmp_path / "stored" / "sub-1"
+    stored.mkdir(parents=True)
+    data = stored / "sub-1_epo.fif"
+    data.write_bytes(b"one")
+    root = tmp_path / "dataset"
+    root.mkdir()
+    (root / "sub-1").symlink_to(stored, target_is_directory=True)
+    linked = root / "sub-1" / "sub-1_epo.fif"
+
+    first = fingerprint_files([linked], root=root)
+    data.write_bytes(b"changed")
+    assert fingerprint_files([linked], root=root) != first
+
+    with pytest.raises(ValueError, match="outside root"):
+        fingerprint_files([data], root=root)
+    with pytest.raises(ValueError, match="outside root"):
+        fingerprint_files([root / ".." / "stored" / "sub-1" / "sub-1_epo.fif"], root=root)

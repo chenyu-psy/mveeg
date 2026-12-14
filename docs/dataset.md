@@ -161,3 +161,19 @@ output root. Review the reasons again if preprocessing changes the data on
 which the exclusion decision was based. See [quality](quality.md#subject-selection-after-review)
 for the post-review workflow and [results](results.md#dataset-level-subject-exclusions)
 for saved-result behavior.
+
+## Several datasets in one analysis
+
+`decoding.init_pipeline()` and `encoding.init_pipeline()` accept a list of
+dataset roots, for example groups or experiments prepared separately:
+
+```python
+pipeline = encoding.init_pipeline(["data/exp1/prepared", "data/exp2/prepared"])
+```
+
+The subjects of all roots are analyzed as one cohort. The roots must share
+task, stage, and trial columns (a column that has no values in one root may
+have any type there), and a `subject_index` may appear in only one root. Each
+root's `subject_selection.tsv` applies to its own subjects. The result file
+stores the list of roots; each subject's input fingerprint includes its own
+root's pipeline fingerprint.
