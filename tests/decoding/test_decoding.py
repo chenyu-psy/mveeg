@@ -1166,6 +1166,22 @@ def _extend_dataset(root, subject):
     builder.finish()
 
 
+def test_dataset_list_decodes_subjects_from_each_dataset(tmp_path):
+    from mveeg._results.store import subject_state
+
+    first = _build_dataset(tmp_path / "first", ["001"])
+    second = _build_dataset(tmp_path / "second", ["002"])
+    pipeline = init_pipeline([first, second])
+    pipeline.prepare_epochs(crop=None, time_bin=50)
+    pipeline.setup_cv(folds=2, repeats=1, trial_averaging=1, permutations=1, seed=4)
+    file = tmp_path / "result.duckdb"
+    pipeline.decode(target="condition", classes={"a": ["a"], "b": ["b"]}, file=file, progress=False)
+    assert {subject: state[0] for subject, state in subject_state(file).items()} == {
+        "001": "complete",
+        "002": "complete",
+    }
+
+
 @pytest.fixture
 def exclusion_analysis(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])

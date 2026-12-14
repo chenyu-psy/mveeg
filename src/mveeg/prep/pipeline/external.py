@@ -123,6 +123,7 @@ class ExternalPipeline:
             event_id=dict(event_id),
             tmin=float(tmin),
             baseline=baseline,
+            on_missing="ignore",
             verbose="ERROR",
         )
         self._array = None

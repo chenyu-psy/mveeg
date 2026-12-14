@@ -25,7 +25,8 @@ Pattern expression builds on the subject model:
 ## Lifecycle
 
 `encoding.init_pipeline()` binds an analysis to one prepared or preprocessed
-mveeg dataset root. Initialization validates the manifest but does not load
+mveeg dataset root, or to a list of them
+([several datasets](dataset.md#several-datasets-in-one-analysis)). Initialization validates the manifest but does not load
 EEG data. The setup methods only record settings; the `estimate_*` call loads
 the data, fits, and writes one DuckDB file. The `estimate_*` methods return
 `None`.

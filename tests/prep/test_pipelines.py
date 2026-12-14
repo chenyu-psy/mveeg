@@ -360,6 +360,20 @@ def test_external_merge_and_transform_protect_identity() -> None:
         )
 
 
+def test_external_subjects_missing_an_event_share_one_dataset(tmp_path) -> None:
+    """A study-wide event_id fits subjects that lack one of its events."""
+    output = tmp_path / "prepared"
+    event_id = {"study": 1, "test": 2}
+    for subject, phases in (("1", [1, 2, 2]), ("2", [2, 2, 2])):
+        init_external(subject_index=subject, data=np.zeros((3, 2, 20))).make_epochs(
+            sampling_rate=100, ch_names=["Cz", "Pz"], events=phases, event_id=event_id
+        ).build_epochs(output, task="exp5")
+
+    dataset = DatasetPipeline(output)
+    assert dataset.subject_indices == ("1", "2")
+    assert dataset.manifest["pipeline_fingerprint"].nunique() == 1
+
+
 def test_external_pipeline_writes_standard_dataset(tmp_path) -> None:
     """Array and MNE inputs converge on the same standard storage contract."""
     output = tmp_path / "prepared"

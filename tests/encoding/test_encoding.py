@@ -652,6 +652,62 @@ def test_subject_exclusions_obey_recompute(tmp_path, monkeypatch, recompute):
                 assert [s for (s,) in subjects] == expected, table
 
 
+def _build_dataset_with(root, subjects, *, task="task", extra=None):
+    """Build a dataset whose trial tables carry one extra column."""
+
+    builder = DatasetBuilder(
+        root,
+        task=task,
+        stage="preprocessed",
+        pipeline_fingerprint=f"pipeline-{root.name}",
+        pipeline_spec={"stage": root.name},
+        recompute="never",
+        subject_indices=subjects,
+        complete_subject_set=True,
+    )
+    for subject in subjects:
+        epochs = _epochs(subject)
+        if extra is not None:
+            metadata = epochs.metadata.copy()
+            metadata[extra[0]] = pd.Series([extra[1]] * len(metadata), dtype=extra[2])
+            epochs.metadata = metadata
+        builder.write_subject(subject, epochs, input_fingerprint=f"input-{subject}")
+    builder.finish()
+    return root
+
+
+def test_dataset_list_is_fit_as_one_cohort(tmp_path):
+    first = _build_dataset_with(tmp_path / "e1", ["001", "002"], extra=("note", "x", "string"))
+    second = _build_dataset_with(tmp_path / "e8", ["003"], extra=("note", pd.NA, "string"))
+    open_pipeline(second).select_subjects(exclude={"003": "poor signal"})
+    file = tmp_path / "subject.duckdb"
+    arguments = {"formula": "a + b", "file": file, "progress": False}
+    pipeline = _pipeline([first, second])
+    pipeline.estimate_subject_slopes(**arguments)
+    assert sorted(subject_state(file)) == ["001", "002"]
+
+    (second / "subject_selection.tsv").unlink()
+    _pipeline([first, second]).estimate_subject_slopes(**arguments)
+    assert sorted(subject_state(file)) == ["001", "002", "003"]
+    with duckdb.connect(str(file), read_only=True) as connection:
+        config = json.loads(connection.execute("SELECT config FROM analysis").fetchone()[0])
+    assert config["dataset"]["root"] == [str(first.resolve()), str(second.resolve())]
+
+
+def test_dataset_list_requires_one_cohort_contract(tmp_path):
+    first = _build_dataset_with(tmp_path / "e1", ["001", "002"])
+    with pytest.raises(ValueError, match=r"\['002'\] appear in more than one dataset"):
+        init_pipeline([first, _build_dataset_with(tmp_path / "copy", ["002"])])
+    with pytest.raises(ValueError, match="share one task"):
+        init_pipeline([first, _build_dataset_with(tmp_path / "other", ["003"], task="other")])
+    with pytest.raises(ValueError, match="different trial columns"):
+        init_pipeline(
+            [first, _build_dataset_with(tmp_path / "e8", ["004"], extra=("x", 1, "Int64"))]
+        )
+    with pytest.raises(ValueError, match="at least one"):
+        init_pipeline([])
+
+
 # ---------------------------------------------------------------------------
 # estimate_hierarchical_slopes
 

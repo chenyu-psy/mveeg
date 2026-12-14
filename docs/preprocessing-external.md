@@ -69,6 +69,7 @@ The coordinates must already use that screen's pixel system. mveeg stores the
 geometry but does not infer units or convert a project format.
 
 Calling `build_epochs()` for additional subjects updates the same dataset root
-through an atomic transaction. The resulting format is identical to raw
-preparation output. See the [dataset contract](dataset.md) and the downstream
+through an atomic transaction. Every subject in one root must use the same
+settings, so pass the study-wide `event_id` even to subjects that lack some of
+its events. The resulting format is identical to raw preparation output. See the [dataset contract](dataset.md) and the downstream
 [quality workflow](quality.md).
