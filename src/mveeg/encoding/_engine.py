@@ -828,8 +828,9 @@ def variance_explained(
     unique part is G_kk / (C_s^-1)_kk: the drop in explained variance when k is
     removed and the other columns take over what they can (exact in least
     squares). Its marginal part is (C_s G C_s)_kk / C_s,kk: what code k explains
-    by itself, the slopes' signal projected on code k alone. The denominator is everything the person's pattern explains, slopes
-    and condition columns, plus p. Values are averaged over subjects.
+    by itself, the slopes' signal projected on code k alone. The denominator
+    is everything the person's pattern explains, slopes and condition
+    columns, plus p. Values are averaged over subjects.
 
     Returns {"population": (n, 2K + 1), "individual": (n, 2K + 1)}, columns total
     R² of the slopes, then the unique R² of each slope, then the marginal R² of
