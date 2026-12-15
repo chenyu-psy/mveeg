@@ -12,7 +12,7 @@ Each `analysis` table contains separate columns:
 - `mveeg_version`, the package version that created the analysis.
 
 Decoding result schema is currently 2 and Encoding result schema is currently
-2 (mveeg 0.5.0, Bayesian pattern models and expression). Schema versions change only for incompatible
+3 (mveeg 0.5.0, Bayesian pattern models and expression). Schema versions change only for incompatible
 stored-format changes. An Encoding file of another schema must be written to a
 new file or replaced with `recompute="all"`.
 
