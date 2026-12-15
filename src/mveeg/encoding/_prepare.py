@@ -191,12 +191,10 @@ def _parse_theory(
             raise ValueError(f"Unsupported formula term: {term!r}.")
         if not products and ("*" in term or ":" in term):
             raise ValueError(
-                f"{term!r}: slope formulas have no interaction terms; each term is a "
-                "component with its own pattern. If the theory predicts a pattern for "
-                "a combination of codes, give it its own code in transform_metadata() "
-                "(for example binding=lambda x: x['color'] * x['number']). To test "
-                "whether a pattern's strength depends on another factor, use "
-                "test_hypothesis() on expression scores."
+                f"Interaction term {term!r} is not supported in the formula. To test "
+                "interactions, use test_hypothesis() on expression scores. If the "
+                "interaction is expected to add its own component, give that component "
+                "a code in transform_metadata()."
             )
         if "*" in term:
             factors = [factor.strip() for factor in term.split("*")]

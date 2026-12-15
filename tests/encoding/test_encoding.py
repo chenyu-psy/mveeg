@@ -94,7 +94,7 @@ def test_formula_rejects_unsupported_terms(formula, message):
 
 @pytest.mark.parametrize("formula", ["a + b + a:b", "a * b", "a + (a:b | subject)"])
 def test_slope_formula_rejects_interaction_terms(formula):
-    with pytest.raises(ValueError, match="no interaction terms"):
+    with pytest.raises(ValueError, match="is not supported"):
         parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b"})
 
 
