@@ -55,12 +55,11 @@ from mveeg.prep import open_pipeline
 
 def test_formula_parses_theory_subject_and_condition_terms():
     parsed = parse_formula(
-        "a * b + c + (a + b | subject) + (1 | condition)",
+        "a + b + c + (a + b | subject) + (1 | condition)",
         hierarchical=True,
         allowed_predictors={"a", "b", "c", "condition"},
     )
-    assert parsed.components == ("a", "b", "a:b", "c")
-    assert parsed.interactions == ("a:b",)
+    assert parsed.components == ("a", "b", "c")
     assert parsed.random == ("a", "b")
     assert parsed.correlated
     assert parsed.condition == "condition"
@@ -91,6 +90,19 @@ def test_formula_parses_theory_subject_and_condition_terms():
 def test_formula_rejects_unsupported_terms(formula, message):
     with pytest.raises(ValueError, match=message):
         parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b", "condition"})
+
+
+@pytest.mark.parametrize("formula", ["a + b + a:b", "a * b", "a + (a:b | subject)"])
+def test_slope_formula_rejects_interaction_terms(formula):
+    with pytest.raises(ValueError, match="is not supported"):
+        parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b"})
+
+
+def test_hypothesis_formula_allows_products():
+    parsed = parse_formula(
+        "a * b + c", hierarchical=False, allowed_predictors={"a", "b", "c"}, products=True
+    )
+    assert parsed.components == ("a", "b", "a:b", "c")
 
 
 def test_condition_codes_must_be_constant_within_condition():
@@ -557,7 +569,13 @@ def test_fit_subjects_write_the_documented_tables(tmp_path):
             "SELECT measure, component, mean, lo, hi FROM r2_subjects WHERE time = 25 "
             "ORDER BY measure, component NULLS FIRST"
         ).fetchall()
-        assert [(m, c) for m, c, *_ in r2] == [("total", None), ("unique", "a"), ("unique", "b")]
+        assert [(m, c) for m, c, *_ in r2] == [
+            ("marginal", "a"),
+            ("marginal", "b"),
+            ("total", None),
+            ("unique", "a"),
+            ("unique", "b"),
+        ]
         assert all(0 <= lo <= mean <= hi <= 1 for *_, mean, lo, hi in r2)
         patterns = connection.execute(
             "SELECT predictor, channel, mean FROM patterns_subjects WHERE time = 25"
@@ -866,15 +884,18 @@ def test_fit_group_write_the_documented_tables(tmp_path):
             "ORDER BY level, measure, component NULLS FIRST"
         ).fetchall()
         assert [row[:3] for row in r2] == [
-            ("individual", "total", None),
-            ("individual", "unique", "a"),
-            ("individual", "unique", "b"),
-            ("population", "total", None),
-            ("population", "unique", "a"),
-            ("population", "unique", "b"),
+            (level, measure, component)
+            for level in ("individual", "population")
+            for measure, component in (
+                ("marginal", "a"),
+                ("marginal", "b"),
+                ("total", None),
+                ("unique", "a"),
+                ("unique", "b"),
+            )
         ]
         # A person's own pattern explains at least what the shared pattern explains.
-        assert r2[0][3] >= r2[3][3] > 0
+        assert r2[2][3] >= r2[7][3] > 0
         assert connection.execute(
             "SELECT class, eta FROM priors WHERE distribution = 'lkj' ORDER BY class"
         ).fetchall() == [("population_correlation", 3.0), ("random_correlation", 2.0)]

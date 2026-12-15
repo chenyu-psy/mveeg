@@ -499,7 +499,10 @@ class EncodingPipeline(ModelPipeline):
         column = config["condition"]
         if formula is not None:
             terms = parse_formula(
-                formula, hierarchical=False, allowed_predictors=set(trials.columns)
+                formula,
+                hierarchical=False,
+                allowed_predictors=set(trials.columns),
+                products=True,
             ).components
             predictors = sorted({part for term in terms for part in term.split(":")})
         else:
@@ -776,7 +779,7 @@ def _subject_design(subject: str, metadata: pd.DataFrame, formula: Formula):
     )
     design = build_design(metadata, parsed, context=f"the trials of subject {subject}")
     _check_condition_space(design.conditions, len(parsed.components), parsed.condition)
-    diagnostics = design_diagnostics(subject, design, metadata, parsed)
+    diagnostics = design_diagnostics(subject, design, parsed)
     return parsed, design, diagnostics.astype({"predictor": "string"})
 
 
