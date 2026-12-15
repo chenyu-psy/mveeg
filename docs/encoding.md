@@ -424,6 +424,13 @@ code correlations are used, and values are averaged over subjects.
   is computed from the full fit; in simulations it was within 0.05
   percentage points on average (at most 0.24) of refitting without the
   component.
+- `marginal`: what one component explains by itself, not conditioned on the
+  others. It is not Nakagawa's marginal R², which is the `population` level
+  below. `marginal` minus `unique` is the part the component shares with the
+  others, so with correlated codes the marginal parts can add up to more than
+  the total. It is computed from the full fit, in its noise metric; refitting
+  with the component alone counts the other components' signal as noise and
+  gave values about 0.1 percentage points lower (at most 0.57) in simulations.
 
 The hierarchical file has two levels (`r2_population`, column `level`):
 `population` is the share of a person's EEG variance that the population
@@ -744,8 +751,8 @@ Details:
   posterior draw as `sqrt(population² + random²)`. It matches the
   `individual` BF, as `population` matches the `population` BF. Sizes are
   never negative, so their intervals do not test an effect; the BFs do.
-- **R².** Proportions (0–1). `measure` is `total` (empty `component`) or
-  `unique`; `level` is `population` or `individual`. Without subject terms
+- **R².** Proportions (0–1). `measure` is `total` (empty `component`),
+  `unique` or `marginal`; `level` is `population` or `individual`. Without subject terms
   the two levels are equal.
 - **Similarity.** `measure` is `population`, `within_person` or
   `random_correlation`; the last two only with `|`.
