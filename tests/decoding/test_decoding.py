@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import mveeg._analysis.pipeline as shared_pipeline
 import mveeg.decoding._analysis as decoding_analysis
 import mveeg.decoding._pipeline as decoding_pipeline
 from mveeg._dataset.store import DatasetBuilder
@@ -1165,6 +1166,22 @@ def _extend_dataset(root, subject):
     builder.finish()
 
 
+def test_dataset_list_decodes_subjects_from_each_dataset(tmp_path):
+    from mveeg._results.store import subject_state
+
+    first = _build_dataset(tmp_path / "first", ["001"])
+    second = _build_dataset(tmp_path / "second", ["002"])
+    pipeline = init_pipeline([first, second])
+    pipeline.prepare_epochs(crop=None, time_bin=50)
+    pipeline.setup_cv(folds=2, repeats=1, trial_averaging=1, permutations=1, seed=4)
+    file = tmp_path / "result.duckdb"
+    pipeline.decode(target="condition", classes={"a": ["a"], "b": ["b"]}, file=file, progress=False)
+    assert {subject: state[0] for subject, state in subject_state(file).items()} == {
+        "001": "complete",
+        "002": "complete",
+    }
+
+
 @pytest.fixture
 def exclusion_analysis(tmp_path):
     dataset = _build_dataset(tmp_path / "dataset", ["001", "002"])
@@ -1197,11 +1214,11 @@ def test_subject_exclusions_skip_inputs_and_obey_recompute(
     pipeline.decode(**arguments)
     before = subject_state(file)
     selection.select_subjects(exclude={"001": "poor signal"})
-    original = decoding_pipeline._input_fingerprint
+    original = shared_pipeline.subject_input_fingerprint
 
-    def included_only(pipeline, subject):
+    def included_only(root, manifest, subject, metadata_variables):
         assert subject == "002", "Excluded subjects must not be read or fingerprinted."
-        return original(pipeline, subject)
+        return original(root, manifest, subject, metadata_variables)
 
     original_prepare = decoding_pipeline._prepare_subject
 
@@ -1212,7 +1229,7 @@ def test_subject_exclusions_skip_inputs_and_obey_recompute(
 
     with monkeypatch.context() as patch:
         patch.setattr(decoding_pipeline, "_prepare_subject", prepare_included)
-        patch.setattr(decoding_pipeline, "_input_fingerprint", included_only)
+        patch.setattr(shared_pipeline, "subject_input_fingerprint", included_only)
         pipeline.decode(**arguments, recompute=recompute)
     expected = ["001", "002"] if recompute == "never" else ["002"]
     assert sorted(subject_state(file)) == expected
@@ -1252,7 +1269,7 @@ def test_all_subjects_excluded_then_restored(exclusion_analysis, monkeypatch):
         before = subject_state(file)
         selection.select_subjects(exclude={"001": "bad", "002": "bad"})
         with monkeypatch.context() as patch:
-            patch.setattr(decoding_pipeline, "_input_fingerprint", fail_fingerprint)
+            patch.setattr(shared_pipeline, "subject_input_fingerprint", fail_fingerprint)
             with pytest.warns(UserWarning, match="All subjects are excluded"):
                 assert pipeline.decode(**arguments, recompute=recompute) is None
         assert subject_state(file) == (before if recompute == "never" else {}), recompute
@@ -1278,7 +1295,7 @@ def test_all_subjects_excluded_in_new_store(exclusion_analysis, monkeypatch):
     def fail_fingerprint(*args):
         pytest.fail("Excluded subjects must not be fingerprinted.")
 
-    monkeypatch.setattr(decoding_pipeline, "_input_fingerprint", fail_fingerprint)
+    monkeypatch.setattr(shared_pipeline, "subject_input_fingerprint", fail_fingerprint)
     with pytest.warns(UserWarning, match="All subjects are excluded"):
         assert pipeline.decode(**arguments) is None
     assert subject_state(arguments["file"]) == {}

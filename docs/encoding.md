@@ -1,10 +1,35 @@
-# Encoding API and result contract
+# Encoding: Bayesian pattern analysis
+
+Encoding asks how coded properties of a trial (for example, how many colors
+and numbers were shown, or the memory load) are expressed in the EEG
+topography at each time bin. For every component code, mveeg estimates a
+*pattern*: one value per channel, in µV per unit of the code. Patterns are
+estimated with a Bayesian linear model, and Bayes factors (BFs) test whether
+patterns are present.
+
+Two analyses share one model and one formula grammar:
+
+- `fit_group()` pools all subjects in one hierarchical
+  (multilevel, linear mixed) model. Use it for population-level conclusions.
+- `fit_subjects()` fits each subject alone. Use it for
+  per-participant estimates and analyses, for example to screen
+  participants.
+
+Pattern expression uses the subject formula, without its priors:
+
+- `estimate_expression()` scores every trial on its subject's patterns,
+  cross-validated, to show how strongly each condition expresses a pattern.
+- `test_hypothesis()` tests a comparison of conditions on those scores across
+  subjects.
 
 ## Lifecycle
 
 `encoding.init_pipeline()` binds an analysis to one prepared or preprocessed
-mveeg dataset root. Initialization validates its manifest and provenance but
-does not load EEG data.
+mveeg dataset root, or to a list of them
+([several datasets](dataset.md#several-datasets-in-one-analysis)). Initialization validates the manifest but does not load
+EEG data. The setup methods only record settings; the `estimate_*` call loads
+the data, fits, and writes one DuckDB file. The `estimate_*` methods return
+`None`.
 
 ```python
 from mveeg import encoding
@@ -16,482 +41,743 @@ pipeline.transform_metadata(
     load=lambda x: (x["color_count"] + x["number_count"] - 1).astype(float),
 )
 pipeline.select_trials(qc="final_status", keep=["accepted"], exclude={})
-pipeline.prepare_epochs(
-    crop=(-0.3, 2.2),
-    time_bin=50,
-    drop_channel_types=("eog", "eyegaze", "pupil", "misc"),
-    drop_channels=(),
-)
-pipeline.setup_model()  # orthogonal condition decomposition, the default
-pipeline.setup_cv(folds=5, seed=None)
-pipeline.encode(
-    formula="1 + color + number + load",
-    target="condition",
-    conditions=TRAINING_CONDITIONS,
-    expression=EXPRESSION_CONDITIONS,
-    generalization=False,  # True adds training-time x test-time grids
-    file="results/condition_variables.duckdb",
-    recompute="never",
-    n_jobs=5,
+pipeline.prepare_epochs(crop=(-0.3, 2.2), time_bin=50)
+pipeline.fit_group(
+    formula="color + number + load + (color + number + load | subject)",
+    prior=None,
+    bf_tests=["population", "random", "individual"],
+    bf_method="draws",
+    warmup=500,
+    iterations=1000,
+    file="results/group.duckdb",
+    recompute="changed",
+    seed=None,
+    n_jobs=4,
     progress=True,
 )
 ```
 
 `transform_metadata()` evaluates its keyword functions in order after artifact
 fields are merged by `subject_index + epoch_index`. Each function returns one
-scalar or trial-aligned column. Derived values, not callable names or manually
-maintained versions, enter each subject's input fingerprint.
+scalar or trial-aligned column. Create every numeric code here; the formula
+does not code categories. Derived values, not callable names, enter each
+subject's input fingerprint.
 
-`select_trials()` handles only QC eligibility and generic exclusions.
+`select_trials()` handles QC eligibility and metadata exclusions. Every
+selected trial enters the fit, so exclude trials that should not inform the
+patterns, for example
+`select_trials(exclude={"probe_cond": ["SS4/MIXED-COLOR", "SS4/MIXED-NUMBER"]})`.
+Codes must be finite in every selected trial.
+
 `prepare_epochs()` crops in seconds, averages EEG into millisecond bins, and
-removes requested channels. The fitted response remains in the original MNE
-EEG units; neither EEG channels nor formula predictors are z-scored.
+removes requested channels. Each time bin is fitted separately. EEG enters the
+model in µV; neither channels nor codes need to be standardized by the user.
 
-`setup_model()` and `setup_cv()` are optional. The default model is the
-orthogonal condition decomposition (`method="orthogonal"`, component penalty
-`0`, condition penalty `0.1`, equal condition weights); the default CV is five
-folds with a generated seed. `setup_model(penalty={"component": 10})` changes
-one penalty and keeps the method's default for the other.
+Releases before 0.5.0 had `setup_model()` and `encode()` (ridge or
+orthogonal fits). They are removed in 0.5.0: the Bayesian pattern models replace the fits, and
+`estimate_expression()` replaces held-out expression. `setup_cv()` remains and
+configures the cross-validation of expression.
 
-## Choosing a method
+## The model
 
-- **`method="orthogonal"` (default)** fits condition means. Use it whenever
-  every training condition has one fixed code for each component, which covers
-  factorial, incomplete, and parametric condition designs. Its theoretical
-  patterns are set by the data, not by a penalty ratio.
-- **`method="ridge"`** fits single trials. Use it when a component varies from
-  trial to trial within a condition, for example a per-trial covariate or an
-  unbinned continuous stimulus value. With condition-constant codes, ridge's
-  split between component and condition columns depends on the penalties, so
-  its component coefficients are not identified by the data.
-
-The orthogonal method stops with an error that points to ridge when a code
-varies within a condition. Results from releases where ridge was the default
-are reproduced with `setup_model(method="ridge")`; their result files must be
-recomputed with `recompute="all"` (see
-[zero-code references](#zero-code-expression-references)).
-
-## Ridge model
-
-With `method="ridge"`, for every subject and time bin, mveeg fits
+For each time bin, every subject's EEG is modeled as
 
 ```text
-Y = X_component B_component + Z_condition B_condition + E
+EEG_trial = subject intercept + sum_k code_k,trial x pattern_k + noise
 ```
 
-by minimizing the unscaled sum of squared residuals plus separate component
-and condition ridge penalties. The intercept is always present and unpenalized.
-The penalty is part of the component decomposition, not a hyperparameter chosen
-by cross-validation. Ridge defaults to component penalty `1.0` and condition
-penalty `0.1`. The component penalty may be `0`; the condition penalty must stay
-positive because the condition one-hot block spans the intercept.
+- **Subject intercepts** are always estimated per subject (the data are
+  centered within each subject), so overall amplitude differences between
+  people never count as an effect.
+- **Noise** is shared across channels with a full channel covariance, which is
+  estimated from the data and integrated out. Each subject has their own noise
+  level per bin; patterns are expressed relative to it, so a subject with
+  twice the noise is assumed to show twice the signal. The estimated noise
+  levels (geometric mean 1 across subjects) are saved in
+  `noise_scales_subjects`.
+- **Patterns** have a population part shared by everyone and, in the
+  hierarchical model, a subject deviation for each component listed in the
+  subject term. A subject's pattern is their noise level times (population
+  pattern + deviation).
 
-## Formula and conditions
+Patterns, deviations and the channel covariance are integrated analytically;
+only the sizes of the patterns (and the correlations of deviations) are
+sampled. The sampler is an ensemble MCMC (differential-evolution moves)
+followed by bridge sampling. Every fit in a bin, including the reduced models
+of `bf_method="bridge"` and the extra fits of the `individual` test, runs
+`warmup` sampler steps (default 500), which are discarded, then keeps the
+draws of `iterations` more (default 1000). Unlike brms's `iter`, `iterations`
+does not include the warm-up. In simulated data with 1–5 components and
+3–15 subjects, 250 warm-up steps gave the same results as 3000; with 1000
+kept draws, interval ends were within about 4% of the interval width of
+long-run values. With three or more components, use more than the
+default 1000 iterations (a warning says so): in EEG data with five
+components, 1000 kept draws left an evidence error of 0.27 log units against
+long runs, and 2000 brought it to 0.09. Raise `warmup` when the chains may not
+have settled, and `iterations` for more precise summaries.
+`fit_subjects()`, `fit_group()` and
+`test_hypothesis()` all take both. The other settings (5000 bridge proposals, three optimizer starts) are internal,
+and all are recorded in `analysis.config`.
 
-The formula contains RHS component terms only. Numeric additive terms, `a:b`,
-and two-way `a * b` are supported. A response, `0`/`-1`, formula functions,
-automatic categorical coding, and `(1 | condition)` are rejected. Create
-numeric component codes explicitly with `transform_metadata()`.
+### Pooling
 
-`conditions` and `expression` map named groups to raw `target` values:
+The two functions differ only in how subjects are combined:
+
+| | `fit_subjects()` | `fit_group()` |
+| --- | --- | --- |
+| Model | one model per subject | one joint model of all subjects' trials, not a second-level analysis of subject fits |
+| Pooling | none: each subject alone | partial: subjects inform each other |
+| Population patterns | not estimated | estimated with uncertainty |
+| Population BFs | none | `population`, `random`, `individual`, `random_correlation`, `population_correlation` |
+| Per-subject BF | `component` | none |
+| Saved | one subject at a time | one result for all subjects |
+
+A model without a subject term pools completely (one pattern for everyone);
+see [Formula](#formula).
+
+## Formula
+
+The formula lists component codes on the right-hand side only:
 
 ```python
-conditions = {
-    "A": ["A"],
-    "B": ["B"],
-    "A+B": ["A+B"],
-}
-expression = {
-    **conditions,
-    "probe": ["probe_1", "probe_2"],
+formula = "color + number + load"
+```
+
+Only numeric additive terms are supported. A response (`y ~`), `0`/`-1`,
+interaction terms (`a:b`, `a * b`), functions, powers and automatic category
+coding are rejected.
+
+Each term is a component with its own pattern, so there are no interaction
+terms. If the theory predicts a pattern for a combination of codes, for
+example a binding process active only when both features are stored, give it
+its own code:
+
+```python
+pipeline.transform_metadata(
+    color=lambda x: x["color_count"].gt(0).astype(float),
+    number=lambda x: x["number_count"].gt(0).astype(float),
+    binding=lambda x: x["color"] * x["number"],
+)
+formula = "color + number + binding"
+```
+
+To test whether a pattern's strength depends on another factor, use
+[`test_hypothesis()`](#hypotheses-on-expression) on expression scores.
+
+The component codes plus
+the intercept must not be aliased in the selected trials: if, for example,
+every condition shows color, number or both, `color + number - both` equals
+the intercept and the patterns cannot be separated. mveeg stops with the exact
+relation (`both = color + number - intercept`). The hierarchical fit checks
+the pooled trials, the subject fit each subject's trials.
+
+### Subject deviations (hierarchical only)
+
+The subject term, in brms/lme4 notation, says which components may differ
+between people:
+
+| Formula | Meaning |
+| --- | --- |
+| `color + number` | population patterns only: everyone has the same pattern (complete pooling) |
+| `color + number + (color + number \|\| subject)` | independent subject deviations |
+| `color + number + (color + number \| subject)` | correlated subject deviations |
+| `color + number + (color \| subject)` | deviations for color only |
+
+Users always write the subject term; there is no default. Leaving it out is
+allowed but assumes every person has exactly the population pattern, which
+overstates the evidence for population patterns when people differ. Subject
+deviations may cover a subset of the components but never a term that is not
+also a population term. `(1 | subject)` adds nothing: intercepts are always per
+subject.
+
+With `|`, the deviations of two components may be correlated across people
+(LKJ prior). This is needed for within-person similarity and the
+`random_correlation` BF. `||` assumes independent deviations; it does not
+force subject estimates to be uncorrelated, but within-person similarity is
+not reported.
+
+`fit_subjects()` rejects any subject term: it fits each subject
+alone.
+
+### Condition term `(1 | column)`
+
+The components rarely explain every condition mean exactly. Leftover
+condition differences that the theory does not predict count as trial noise
+unless the formula names the condition column:
+
+```python
+formula = "color + number + load + (color + number + load | subject) + (1 | label)"
+```
+
+One condition term adds condition patterns at the population level and per
+subject (brms would write `(1 | label) + (1 | subject:label)`). Unlike brms,
+these condition patterns are kept orthogonal to the theory: they can absorb
+only what the component codes cannot express, so the component patterns and
+their BFs keep the same meaning with or without the term. The leftover space
+is built from the full theory and every condition counts equally (unweighted
+condition means), and it stays fixed when a BF removes a component.
+
+When to include it:
+
+- **Include it** when conditions may differ in ways the theory does not
+  describe, for example in a factorial design whose codes do not cover every
+  condition difference. Without it, those differences inflate the noise
+  estimate. The noise estimate sets the µV scale of the prior and the metric
+  of R² and similarity, so the term can change those results too.
+- **Leave it out** when leftover condition differences are not of interest
+  and are expected to be negligible.
+- **Write the same condition term in every formula you compare**, so the
+  noise estimates match.
+
+Rules: codes must be constant within each condition (mveeg names the condition
+otherwise), every subject must use the same codes for the same condition, and
+the term needs more conditions than components plus one. Conditions are never
+inferred from code combinations. Only `subject` and one condition column may
+appear as grouping terms; other grouping terms, codes inside the condition
+term, and `||` with a condition column are rejected. Trial-varying codes (for
+example a per-trial covariate) cannot be combined with a condition term in
+this version. Without a condition term they are allowed: the model is then a
+trial-level regression, and no condition is needed.
+
+## Priors
+
+Each pattern has a Normal prior with the shape of the noise covariance and a
+size: the RMS over channels of the pattern in µV per SD of its code. Sizes
+have log-normal priors. The defaults are
+
+```python
+from mveeg.encoding import lkj, lognormal
+
+prior = {
+    "population": lognormal(median=0.5, factor=10),          # population patterns
+    "random": lognormal(median=0.5, factor=10),              # SD of subject deviations
+    "condition": lognormal(median=0.5, factor=10),           # condition patterns
+    "random_correlation": lkj(1),                            # correlation of deviations
+    "population_correlation": lkj(1),                        # correlation of population patterns
 }
 ```
 
-Every raw value maps to at most one group within each mapping. `expression`
-must contain all training values but may use different group labels and add
-values that never enter fitting. `expression=None` copies `conditions`.
+`median` is the prior median size in µV per code SD; `factor` is one prior SD
+on the log scale (with `factor=10`, 68% of the prior lies between 0.05 and
+5 µV per code SD). This is brms's `lognormal(-0.69, 2.30)` on the size, since
+log(0.5) = -0.69 and log(10) = 2.30. µV are converted to each fit's units with
+the pooled noise SD of the bin. `lkj(1)` is uniform over correlation
+matrices; larger `eta` favors correlations near 0.
 
-The condition keys define the complete condition basis. In ridge, exact overlap
-between component and condition spaces is intentional and handled by the
-penalties.
-For both methods, the theoretical components together with the intercept must
-be linearly independent in the training trials of every subject and every fold.
-If they are aliased, the data cannot separate their patterns: ridge would still
-return coefficients, but the split among the aliased terms would be set by the
-penalties. `encode()` therefore stops with an error that names each relation,
-for example `interaction = color + number - intercept` when every condition
-contains color, number, or both. Remove or recode one term in each relation.
-Near-dependence is not an error; the component condition number in
-`design_diagnostics` records it.
+`population_correlation` (hierarchical, two or more components) lets the
+population patterns of different components share electrodes a priori.
+`constant(0)` instead fixes them as independent, which with a few subjects
+pulls `population` similarity toward 0.
 
-## Orthogonal condition decomposition (default)
-
-The default method estimates a condition-space decomposition without competing
-theoretical and full-condition columns:
+Pass only the classes you change; omitted classes keep their defaults:
 
 ```python
-pipeline.setup_model(
-    method="orthogonal",
-    penalty={"component": 0.0, "condition": 0.1},  # the defaults
-    weights=None,  # equal condition weights; or positive weights for all condition keys
+pipeline.fit_group(
+    formula=formula,
+    prior={"population": lognormal(median=1.0, factor=10)},
+    bf_tests=["population"],
+    file="results/group_prior_median1.duckdb",
 )
 ```
 
-`weights` is
-specific to the orthogonal method and is normalized to sum to one, then saved
-in `analysis.config.model` with the method and penalties. Orthogonal codes must
-be constant within every training condition; pooling different predictor codes
-under one condition key raises an error instead of silently averaging them.
+Classes the formula does not contain are rejected (for example `random`
+without a subject term). `fit_subjects()` has the classes
+`component` (component patterns) and `condition`. Only `lognormal()` for sizes,
+`lkj()` for correlations and `constant(0)` for `population_correlation` are
+available. Arguments of `lognormal()` are
+keyword-only, because brms's positional arguments mean the log-scale mean and
+SD.
 
-Let `U` contain training condition means, `A=[1, X]` the condition-level theory
-design, and `W` the fixed positive diagonal condition weights. The estimator is
+**Robustness check.** BFs depend on the prior; posterior patterns hardly do
+when the data are informative. Refit with a smaller and a larger median (for
+example 0.2 and 1.0 µV) into separate files and report whether conclusions
+change. The full prior is saved in `priors` and `analysis.config`.
 
-```text
-minimize ||sqrt(W) (U - A Theta - R)||_F^2
-         + lambda_component ||Theta_components||_F^2
-         + lambda_condition ||sqrt(W) R||_F^2
-subject to A' W R = 0
+## Bayes factors
+
+BFs are requested by name and are none by default; a fit without BFs gives
+only the full model's posterior and is much faster. All BFs are natural-log
+BFs: positive values favor the more complex model, `log_bf = 2.3` is a BF of
+10, `log_bf = -2.3` is 1/10. Every test is computed for each component and
+time bin.
+
+### Hierarchical tests
+
+Write a model by its two parts for one component: the first digit is the
+population pattern, the second the subject deviations; every other component
+keeps all its terms.
+
+| Test | Models | Question |
+| --- | --- | --- |
+| `population` | M11 vs M01 | Is there a pattern shared by the population? |
+| `random` | M11 vs M10 | Do people differ from the shared pattern (BF for the SD of subject deviations)? |
+| `individual` | M01 vs M00 | Do people have patterns at all, shared or not? |
+| `random_correlation` | free vs 0 | Do people's deviations from two population patterns correlate (`\|` only)? |
+| `population_correlation` | `lkj` vs `constant(0)` | Is the correlation of the two population patterns different from 0? |
+
+`random` and `individual` are computed for components with subject
+deviations and need a subject term. `random_correlation` tests one pair at a
+time with the other correlations free, and needs `|` with at least two
+components in the subject term. It tests the deviation correlation (see
+[Similarity](#similarity-hierarchical)), not
+within-person similarity, which has no BF.
+
+`population_correlation` also tests one pair at a time with the other
+correlations free, and needs an `lkj()` `population_correlation` prior. Like
+`population` similarity, it is about the overlap of topographies, not a shared process. Its precision is set
+by the number of channels, not subjects: in a simulation with 80 subjects and
+28 channels, the correlation's interval was about [-.36, .40] while
+`population` similarity was [-.01, .08]. So it stays modest however many
+subjects there are; read overlap from `population` similarity.
+
+**Reading `population` next to `individual`.** `population` asks whether the
+average person shows the pattern; `individual` asks whether people show
+patterns at all. A strong `individual` with a weak `population` means people
+show patterns that do not share a direction or topography, so the average
+cancels out. There is no overall BF: M11 vs M00 equals `population +
+individual` on the log scale.
+
+**`random` asks whether people differ.** Evidence for `random`
+says that people's patterns differ more than trial noise explains. Evidence
+against it says the shared pattern describes everyone.
+
+### Per-subject test
+
+`fit_subjects(bf_tests=["component"])` gives, for each subject,
+component and bin, the BF of that subject's model with versus without the
+component ("does this person show the pattern"), with the condition leftover
+space kept fixed. Summing these log BFs over subjects is not a population BF:
+it tests whether every subject shows some pattern.
+
+### `bf_method`
+
+- `"draws"` (default) computes every requested BF from the full model's
+  posterior draws, except `individual`, which needs one extra fit per
+  component (the model without that component's population pattern) and
+  comes from its draws. In simulations with one to three components and 3 or
+  15 subjects, where |log BF| < 4.6 (BF between 1/100 and 100), errors
+  against the exact method averaged about 0.1 log units, and draws and the
+  exact method put a BF on different sides of 1/10, 1/3, 3 or 10 only when
+  it was within a few tenths of that cut-off.
+- `"bridge"` fits each reduced model with bridge sampling (for
+  `random_correlation` and `population_correlation`, the model with that
+  correlation fixed at 0). It is
+  several times slower.
+
+BFs beyond about ±10 log units are strong evidence with either method, but
+with `"draws"` their exact value is imprecise; use `"bridge"` when exact
+values matter. Only the models the requested tests need are fitted.
+
+Correlation BFs (`random_correlation`, `population_correlation`) from
+`"draws"` can overstate the evidence for a correlation, and give a warning.
+In EEG data with 80 subjects and five components, a pair whose bridge log BF
+was 0.5 read 3.6 from draws. Use `"bridge"` for correlation BFs you report.
+
+## Similarity (hierarchical)
+
+**Similarity** (`similarity_population`) compares two components'
+topographies by their cosine in the noise metric. It describes overlap and
+sign at the scalp, not whether two codes share a process:
+
+- `population`: similarity of the two population patterns. Read it as overlap
+  (interval away from 0; negative means the same electrodes with opposite
+  sign), not identity: values are pulled toward 0 by uncertainty, so a value
+  below 1 does not rule out a shared component. When codes are correlated, the posterior-mean patterns
+  in `patterns_population` blend the components, so read overlap from this
+  measure rather than by comparing those patterns.
+- `within_person` (`|` only): expected similarity of the two patterns within
+  one person, population plus deviations. It mixes `population` similarity
+  and `random_correlation`, and has no BF.
+- `random_correlation` (`|` only): the correlation across people of their
+  deviations from the two population patterns, the parameter tested by the
+  `random_correlation` BF.
+
+**Reading `random_correlation`.** Like lme4's random-slope correlation, it is
+a between-person correlation: at each electrode, the correlation across
+people of their deviations from the population patterns of A and of B, pooled
+over electrodes. With one electrode it would ask whether people with a
+stronger-than-average effect of A also show a stronger-than-average effect of
+B. With many electrodes it mixes differences between people with topography. If
+people differ only in overall strength (a person shows both patterns 20% more
+strongly), their deviations are 0.2 times each population pattern; when the
+two population patterns have opposite signs at the same electrodes, the
+correlation is negative although the strengths go together. Read it with
+`population` similarity. With few subjects (5-20) its LKJ prior pulls it
+toward 0, so its BF is usually weak.
+
+## Variance explained (R²)
+
+R² is an effect size reported next to the BFs, not a test. In each posterior
+draw it is the share of the EEG variance that the component patterns explain,
+explained / (explained + noise), as in brms `bayes_R2()`, in the noise metric
+of sizes and similarity: channel directions are weighted by their noise, so
+the value does not change with the reference or montage. Each subject's own
+code correlations are used, and values are averaged over subjects.
+
+- `total`: what all components explain together.
+- `unique`: what one component explains beyond the others, the drop in R²
+  when it is removed and the others take over what they can (ΔR² in
+  hierarchical regression). With correlated codes the unique parts do not
+  add up to the total, and a component the others largely predict (such as a
+  score computed from hit and false-alarm rates that are also components)
+  can have a clear pattern but little unique R². It
+  is computed from the full fit; in simulations it was within 0.05
+  percentage points on average (at most 0.24) of refitting without the
+  component.
+- `marginal`: what one component explains by itself, not conditioned on the
+  others. It is not Nakagawa's marginal R², which is the `population` level
+  below. `marginal` minus `unique` is the part the component shares with the
+  others, so with correlated codes the marginal parts can add up to more than
+  the total. It is computed from the full fit, in its noise metric; refitting
+  with the component alone counts the other components' signal as noise and
+  gave values about 0.1 percentage points lower (at most 0.57) in simulations.
+
+The hierarchical file has two levels (`r2_population`, column `level`):
+`population` is the share of a person's EEG variance that the population
+pattern explains, and `individual` the share that a person's own pattern
+(population plus deviation) explains, averaged over persons with the
+estimated deviation variance; it matches the `individual` size. A
+component's `population` unique R² divided by its `individual` unique R² is
+the share of a person's pattern that is shared: 1 means everyone shows the
+population pattern, 0 means no part of the patterns is shared. The subject
+file has each subject's own value (`r2_subjects`). A condition term
+`(1 | condition)` is not counted in R²; its variance stays in the
+denominator, as it would in the noise without the term.
+
+Single-trial R² is small because most of a trial's EEG is activity unrelated
+to the task: in a 12-subject working-memory dataset the `individual` R² of three
+components was 0.3–0.7% after stimulus onset. The same effect explains much
+more of averaged data: with single-trial R² r and t trials per average, about
+r / (r + (1 − r) / t), so 0.7% becomes about 41% of the variance of
+100-trial averages. R² from draws is never exactly 0 (before stimulus onset
+it was at most 0.03%), so read it with its interval and the BFs.
+
+## The two functions
+
+`fit_group()` estimates population patterns, subject
+patterns and deviations with partial pooling, and gives every population BF.
+**Use it for population-level conclusions.**
+
+`fit_subjects()` fits each subject with the same model, prior and
+grammar (without a subject term) and saves subject-level results only. Use it
+to screen participants (partial pooling in the hierarchical fit can hide a
+participant who lacks the shared pattern) and for per-participant analyses
+and BFs. Its limits:
+
+- no population patterns, population BFs or similarity;
+- weak patterns are shrunk toward 0 by each subject's prior, so an average of
+  subject patterns understates the population pattern;
+- with correlated codes, the posterior-mean patterns are blended (each is
+  pulled toward the others' patterns where the data cannot separate them), so
+  compare the patterns of correlated components with expression, not with
+  subject patterns;
+- group steps done downstream (for example averaging the posterior-mean
+  patterns, or a t-test on them) are the user's own two-step analysis, which
+  ignores each subject's uncertainty and can disagree with the hierarchical
+  fit.
+
+The two files use the same table names for the same content
+(`patterns_subjects` has the same columns in both).
+
+## Pattern expression
+
+Expression shows how strongly each trial, and so each condition, carries a
+component's pattern. Patterns are each subject's least-squares patterns for
+the formula and are always cross-validated, so a trial is never scored by a
+model that saw it.
+
+```python
+pipeline.setup_cv(folds=5, seed=None, expression_only={})
+pipeline.estimate_expression(
+    formula="color + number + load + (1 | label)",
+    condition="label",
+    generalization=False,
+    file="results/expression.duckdb",
+    recompute="never",
+    seed=None,
+    n_jobs=4,
+    progress=True,
+)
 ```
 
-The intercept is included in `A` and unpenalized. Theoretical components can be
-correlated: they are not sequentially orthogonalized. With the weighted theory
-projector `P_A`, the solution has independent parts:
+In each fold, the subject's patterns (same formula as
+`fit_subjects()`) are fitted to the other folds' trials in every
+bin with a flat pattern prior: the posterior-mean pattern `b` is the
+least-squares pattern, and `S` is the posterior-mean channel covariance. They
+give each held-out trial `y` the score
 
 ```text
-Theta = weighted ridge fit of U to A
-R = (I - P_A) U / (1 + lambda_condition)
-M = A Theta + R
+expression = (y - m)' inv(S) b / sqrt(b' inv(S) b)
 ```
 
-QR projection and an augmented least-squares solve avoid unnecessary normal
-equations. Residual patterns are orthogonal to the full theoretical space,
-including intercept.
+with `m` the training trials' mean. Expression uses no size prior. Scaling a
+pattern does not change its score, so a size prior could change scores only by
+mixing the patterns of correlated codes, which would make one code's pattern
+express the other code. Weighting channels by `inv(S)` uses the
+noise covariance, so channels with correlated noise do not count twice. The
+score is in units of the subject's trial noise: trial-to-trial noise has an SD
+of about 1 for every subject, and a condition mean of 0.3 means the pattern
+is present at 0.3 noise SDs relative to the average trial.
 
-The two penalties have different roles:
+`condition` names the column of conditions. Folds are stratified by it (every
+fold contains every condition), `generalization=True` groups the train x test
+time scores by it, and `test_hypothesis()` compares its conditions. Every
+condition that enters fitting needs at least `folds` trials per subject.
 
-- `component` shrinks the theoretical patterns. It defaults to 0 because the
-  theory design must be identifiable, so no shrinkage is needed to estimate
-  it. With 0, the patterns do not depend on how codes are scaled: multiplying
-  a code by 10 divides its pattern by 10. A positive value is useful only for
-  near-collinear codes. It then depends on code scale, and on this mean-scale
-  loss it is strong: a 0/1 code with variance .25 keeps 1/(1 + 4 * penalty)
-  of its amplitude, about 20% at penalty 1.
-- `condition` only rescales the residual condition patterns by
-  `1 / (1 + lambda_condition)`. It never changes the theoretical patterns.
-  It does change the fitted trial predictions, and therefore the training
-  residuals from which the noise covariance, and so the expression metric,
-  are estimated.
+`setup_cv()` sets the number of `folds`, the fold `seed` (`None` uses the
+analysis seed) and `expression_only`: trials that are scored but never fitted,
+for example conditions whose codes are undefined,
+`expression_only={"probe_cond": ["SS4/MIXED-COLOR", "SS4/MIXED-NUMBER"]}`.
+Their codes need not be finite.
 
-With `component=0` and weights proportional to training-trial counts, the
-theoretical patterns equal ordinary least squares of the trials on the codes. `M` is a denoised
-estimate, not an exact decomposition of observed condition means. Because this
-loss averages over conditions with total weight one, its penalty magnitudes
-are **not interchangeable** with the trial-sum ridge penalties. No automatic
-truth-based or held-out-expression-based penalty tuning is performed.
+Cross-validation matters for any comparison that involves the component's own
+code: scoring the training trials would make conditions with a high code look
+more expressive by construction.
 
-The theory design must have full column rank including intercept to report
-identified individual components. Exact aliases stop `encode()` with the same
-error as ridge, which names each relation;
-near-collinear full-rank codes remain supported with regularization and a
-`weighted_theory_condition_number` diagnostic. Regularization improves
-stability but cannot create independently identified effects from a redundant
-experimental design. No observed zero condition or complete factorial is
-required. For A/B/AB conditions, intercept+a+b can be full rank and leave
-exactly zero residual condition space; adding an unidentifiable interaction
-does not create new information.
+With `generalization=True`, the model trained at each time bin also scores
+held-out trials at every other bin; `generalization_subjects` keeps the mean
+score per condition, so no extra per-trial rows are stored.
 
-Unequal trial counts affect precision of the condition means, not their fixed
-scientific weighting. Equal weights define an equal-condition population;
-custom positive weights define another stated population. The same weights
-apply to every fold and subject. Each training fold must contain every condition.
+**Figures.** Condition means are plain averages of the scores; compute them
+downstream, for example per subject and condition with a within-subject
+interval. They need no model.
 
-The result tables and `predictors.role` values are unchanged. In this mode,
-`condition[...]` coefficients are constrained residual **condition patterns**,
-not coefficients from the overlapping ridge solve or an arbitrary residual
-basis. Their weighted orthogonality can be checked from saved condition codes
-in `trials` and weights in configuration. Model-rank diagnostics use the effective
-condition-space design. Full-data coefficients and fold-only covariance/
-expression follow the existing lifecycle. Expression-only conditions are
-allowed, and expression still uses the existing training-mean reference:
-this change does not include the separately evaluated expression redesign.
+## Hypotheses on expression
 
-The method is an allocation convention, not proof of distinct neural sources.
-If a generative omitted effect overlaps the theoretical condition space, that
-overlap is assigned to theory by definition. Neither method can identify the
-original latent attribution from these data alone. Low trial counts and low
-SNR remain sources of variance; strongly shrinking theory can increase bias.
+`test_hypothesis()` reads the scores of `estimate_expression()` from the file,
+fits one model per hypothesis, and returns a data frame; it saves nothing and
+does not reload EEG.
 
-### Paired comparison with ridge
+```python
+pipeline.test_hypothesis(
+    name="load_by_color_count",
+    component="load",
+    hypothesis="color_count = 0",
+    formula="color_count",
+    by="setsize",
+    file="results/expression.duckdb",
+)
+```
 
-The reproducible synthetic comparison is
-`tests/encoding/benchmark_orthogonal.py`. It uses seed 271032, 100 replicates
-per scenario, six incomplete-factorial conditions with no observed zero,
-correlated predictors (r approximately .954), eight correlated channels with
-average-reference rank loss, and either six trials per condition or uneven
-counts `[4,8,5,9,6,4]`. Noise scales are .2, .8 and 1.6. Both estimators see
-identical training EEG and independent held-out condition means (20 trials per
-condition), on unchanged raw code scales. The predeclared penalty grid is
-component `[.1,1,10]` by condition `[.01,.1,1]`; there is no truth-selected winner.
-The grid predates the component default of 0 and does not include it.
+`hypothesis` compares a linear combination with 0 using `=`, `>` or `<`, for
+example `"COLOR - NUMBER > 0"`. Names that are not plain identifiers, such as
+`` `2C0N` `` or the numeric level `` `2` ``, go in backticks. The names are
 
-One residual scenario is orthogonal by construction, which favors the new
-allocation assumption. A second intentionally has overlapping omitted signal.
-Theoretical-pattern error then uses the explicitly projection-defined target,
-not the unknowable original latent attribution. At component=1, condition=.1,
-with uneven counts, the results are:
+- levels of `factor` (the condition column by default): conditions sharing a
+  level are averaged with equal weight, and the weights must sum to 0,
+  because each subject's overall score level carries no information; or
+- with `formula`, terms of a regression of the condition means on
+  condition-level columns (conditions weighted equally), for example
+  `formula="color_count"` and `"color_count = 0"` for the effect of color
+  count. Unlike slope formulas, hypothesis formulas accept products (`a:b`,
+  `a * b`) for interactions between condition-level columns.
 
-| Residual generation | Noise | Theory MSE ridge / orthogonal | Held-out MSE ridge / orthogonal |
-| --- | ---: | ---: | ---: |
-| Orthogonal | .2 | .01730 / .01198 | .00561 / .01518 |
-| Orthogonal | .8 | .03085 / .02721 | .09127 / .07816 |
-| Orthogonal | 1.6 | .07186 / .07249 | .35392 / .26922 |
-| Overlapping | .2 | .03111 / .02652 | .00557 / .03003 |
-| Overlapping | .8 | .04474 / .04161 | .09086 / .09125 |
-| Overlapping | 1.6 | .08220 / .08431 | .36284 / .28610 |
+`by` repeats the test within each level of one or more columns, and
+`conditions` restricts it to some conditions. Columns used by a hypothesis
+must be constant within each condition and must exist in `transform_metadata()`
+when `estimate_expression()` runs: the test reads the `trials` table saved
+then. Expression-only conditions can be compared like any other.
 
-Across all 108 scenario/grid combinations, orthogonal mode has lower
-theoretical-pattern error in 70, held-out error in 57, and original-generative
-coefficient error in 72. These are sensitivity counts from a bounded simulation,
-not confidence probabilities or universal superiority. The practical benefit is
-removal of residual-penalty allocation dependence and, in several noisy cases,
-better recovery/prediction. Low-noise full prediction and some high-noise theory
-estimates are worse. A separate near-collinearity test confirms regularization reduces
-coefficient variance relative to unregularized projection; it does not promise
-that every setting is more stable than the current, heavily shrunk ridge model.
-On a small 32-trial/five-condition/four-channel/two-bin fit, median numerical
-fit time over five batches of 1,000 was about 10 microseconds for ridge and
-23 microseconds for orthogonal mode. This adds a small QR/least-squares cost;
-it is not an end-to-end EEG performance benchmark.
+Every time bin, or every segment of `segments`, gets its own model:
 
-## Cross-validation, covariance, and expression
+```python
+segments={"early": (100, 300), "delay": (500, 1300)}  # ms
+```
 
-Training trials are split with one shuffled stratified K-fold partition. Every
-training condition must contain at least `folds` eligible trials. Nontraining
-expression trials are distributed across folds, and every selected trial is
-evaluated exactly once. There are no repeats and no `output="mean" | "all"`
-dimension. Subjects run one at a time; `n_jobs` controls parallel folds within
-the active subject.
+Each trial's scores are averaged over the bins whose centers lie in the
+segment, and the segments replace the bins in the output. Choose segments
+before looking at the results.
 
-Within a fold, the complete component-plus-condition model is fit only on its
-training trials. Channel covariance is estimated from that model's training
-residuals at each time bin. Residuals are converted to correlation scale,
-Ledoit-Wolf shrinkage is applied, and the result is transformed back to raw
-covariance and precision scale. The estimator is fixed and has no public
-selector.
-
-Held-out EEG is centered by the training-fold channel/time mean. Signed
-component expression is
+**The model.** For one bin and one `by` group, the trials of the conditions
+with nonzero weight are modeled as
 
 ```text
-s = y' inv(Sigma) beta / sqrt(beta' inv(Sigma) beta)
+expression = subject intercept + (effect + subject deviation) x contrast
+             + condition differences outside the contrast + noise
 ```
 
-After held-out expression is complete, mveeg fits the same model once to all
-training trials. Only this full-data raw-scale beta is written to
-`coefficients`; fold betas remain internal.
+`effect` is the hypothesis's value, for example the difference COLOR - NUMBER
+or the color-count effect, in units of trial noise. Subject deviations let
+people differ in the effect; the condition term (with three or more
+conditions) absorbs condition differences the hypothesis does not describe.
+Unequal trial counts are handled at the trial level. As in the pattern models, each
+subject is in their own noise units.
 
-## Zero-code expression references
+**Results.** One row per bin (`time`) or segment (`segment`) and `by` level
+with columns `hypothesis` (the `name`), `component`, the `by` columns,
+`estimate`, `lo`, `hi` (posterior mean and 95% interval of the effect),
+`log_bf`, `probability`, `effective_draws` and `half_split`:
 
-Raw `pattern_expression` is measured from the training-mean trial, so its zero
-depends on the mix of training trials. For figures, a more natural zero is often
-a baseline condition. `encode()` adds this automatically, with no argument:
+- `=` gives the natural-log BF of an effect versus none, with the subject
+  deviations kept in both models, so people may still differ around an
+  average of 0. Positive values favor an effect; `probability` is empty.
+- `>` and `<` give `probability`, the posterior probability of the
+  hypothesis, and `log_bf`, the log ratio of the probabilities of the
+  hypothesis and its opposite.
+- `effective_draws` is the smallest effective number of posterior draws
+  among the sampled variances; `half_split` is the absolute difference
+  between the log BFs from the two halves of the draws. If `effective_draws`
+  is low, rerun with a larger `iterations`.
 
-- A component is **referenced** when its code is constant within each training
-  condition and at least one training condition has code exactly `0`. For
-  `presence` coded 0/1, the reference is every trial with `presence == 0`.
-- Components without a code-0 condition (for example set size coded 2/4, or a
-  -0.5/0.5 contrast) and components that vary within a condition keep the raw
-  zero only.
-- The same rule covers interactions: `a:b` is referenced to every trial whose
-  product is 0, that is, every trial without both `a` and `b`.
-- Matching is exact. A code computed as `0.1 + 0.2 - 0.3` is not 0; round or
-  define codes explicitly in `transform_metadata()`.
+Each subject's scores are on their own patterns, so subjects need not share a
+topography; the effect is the average of their condition differences, which
+must agree in direction.
 
-Every subject has every training condition, so every subject gets the same
-referenced components. If they differ anyway, encoding stops with an error.
+Test hypotheses only where the pattern models show the pattern (for example, the
+`individual` BF of `fit_group()`); elsewhere the scores are
+noise.
 
-### What the reference does
+**Priors.** The classes are `population` (the effect), `random` (SD of the
+subject deviations) and `condition`, with the defaults of the pattern models, in µV
+per SD of the contrast code. They are converted to the score scale in every
+bin with the subjects' channel noise SDs (`channel_noise_subjects`). Small
+effects are pulled toward 0, so near 0 the intervals are somewhat narrower
+than a t interval across subjects.
 
-The fitted model, filters, and noise estimates are unchanged. For component `k`,
-fold `f`, and time `t`:
+## Execution, recompute and seeds
 
-```text
-R_fk         = code-0 trials that did not train the fold-f model
-offset_fk(t) = mean raw expression of R_fk at t (equal trial weights)
-referenced   = raw expression - offset_fk(t)
-```
+`fit_subjects()` saves subjects one at a time, each in one
+transaction, with the same rules as decoding:
 
-So 0 means "same as code-0 trials at that time point". One offset is subtracted
-from every trial of a fold, so differences between conditions are unchanged
-within a fold; across folds they can move slightly when conditions are unevenly
-spread over folds. Referencing changes where 0 sits in figures, not condition
-differences or tests on them. Compare conditions; tests of a single condition
-against 0 are not meaningful for raw or referenced expression.
+- `recompute="never"` (default) reuses complete subjects and fits missing or
+  failed ones;
+- `"changed"` also refits subjects whose dataset files or derived metadata
+  changed;
+- `"all"` refits every subject and may reset an incompatible configuration.
 
-Training-condition reference trials contribute only to the fold that held them
-out. Expression-only code-0 trials never train any model, so they are projected
-under every fold as **auxiliary** reference evidence. They appear only in the
-evidence table and never duplicate public rows. A fold without held-out code-0
-trials, or a nonfinite reference projection, stops with an error.
+`n_jobs` fits subjects in parallel. A failure records its reason in
+`subjects`, without partial rows, and stops the run. `estimate_expression()`
+follows the same rules; changing `setup_cv()` changes its settings.
 
-### Result tables
+`fit_group()` treats the fit as one unit, reused or
+refitted whole and written in one transaction: if anything fails, nothing is
+written. `recompute="changed"` (default) reuses the saved result when the
+settings and every subject's data are unchanged, and refits everything when
+the subject set or any subject's data changed. `"all"` always refits.
+`"never"` raises an error, because a pooled fit has no per-subject results to
+keep. A refit reloads every subject's EEG. `n_jobs` fits time bins in
+parallel.
 
-`pattern_expression` and `condition_pattern_expression` are unchanged. When at
-least one component is referenced, encoding also writes:
-
-- `referenced_pattern_expression(subject_index, epoch_index, time, component,
-  expression_group, raw_expression, reference_expression, expression, fold)`:
-  referenced components only; `expression = raw_expression -
-  reference_expression`.
-- `expression_references(subject_index, fold, component, time, reference_value,
-  reference_expression, n_trials)`: the offset of each fold model.
-- `expression_reference_trials(subject_index, epoch_index, fold, component, time,
-  reference_value, weight, raw_expression, auxiliary)`: which trials formed each
-  offset, with `weight = 1/N`.
-
-The views `condition_referenced_pattern_expression` (trial-weighted `mean`,
-`n_trials`, `n_folds`) and `fold_condition_referenced_pattern_expression`
-summarize them. Neither reports a trial-based SE, because a shared offset makes
-trial errors dependent; use participants as the inferential unit.
-
-`analysis.config.expression_reference` records the rule. Result files written
-before automatic references lack it, so they report incompatible settings and
-need `recompute="all"`.
-
-### Synthetic check
-
-`tests/encoding/benchmark_expression_reference.py` is a fixed-seed synthetic
-comparison through the actual CV fitting path: 200 paired replicates at each
-of noise-only, weak (.25) and strong (1) signal levels, four folds, uneven
-condition counts `[7,11,8,5]`, expression-only counts `[1,3]`, correlated
-predictors and 12 correlated average-referenced channels. The same fitted
-models supply raw and referenced scores; there is no truth-based parameter
-tuning or extra half-training split.
-
-| Signal | Displayed zero-code A mean, raw / referenced | A SD, raw / referenced | D−A mean, raw / referenced |
-| --- | ---: | ---: | ---: |
-| Weak .25 | −.4594 / .0194 | .5502 / .5062 | .9466 / .9427 |
-| Strong 1 | −2.8842 / −.0042 | .5937 / .5938 | 6.3438 / 6.3126 |
-
-Here A and the expression-only reference observations have the same generative
-mean, so the approximately zero referenced A mean demonstrates the intended
-observed-reference origin in this case, not a guarantee for every zero-coded
-condition under other components or omitted effects. Noise-only D−A means
-were .0058 ± .0744 Monte Carlo SE raw and −.0011 ± .0738 referenced: there was
-no demonstrated new systematic gradient. Within-fold differences were
-preserved within `1.8e-15`; the pooled reference evidence centered itself
-within `1.1e-15`. Aggregate D−A can change because folds have unequal mixtures.
-These bounded results show useful origin calibration without the previous
-independent-half fitting variance cost. They do not establish universal
-variance improvement or neural-source identification.
-
-## Temporal generalization
-
-`encode(..., generalization=True)` asks whether a component pattern fitted at
-one time is expressed at another time. The default is `False`. Each fold model
-fitted at training time `s` keeps its training mean and expression filter from
-`s`, and scores the same held-out trials at every test time `t`:
-
-```text
-score(s -> t) = (y(t) - m(s))' inv(Sigma_s) beta_s / sqrt(beta_s' inv(Sigma_s) beta_s)
-```
-
-Trials and folds follow the same-time rule: a training-condition trial is
-scored only by the model that did not train on it, and each expression-only
-trial by the one fold it is assigned to. At `t = s` the score is the same-time
-`pattern_expression` value, so the diagonal of each grid reproduces
-`condition_pattern_expression`. Centering with the training-time mean `m(s)`
-shifts every trial scored by one fold model by the same amount in a cell, so
-condition differences and referenced scores do not depend on it.
-
-There is no separate trial mapping. Encoding has no correct class to check,
-so the grid uses the existing `expression` groups. Every trial selected for
-expression enters the grid of its group. Comparing a training window with a
-test window is done downstream by averaging the cells of those windows; the
-grid itself uses the `prepare_epochs()` time bins.
-
-Referenced components (see above) also get a referenced grid. In every cell,
-the offset is the mean score of the held-out code-0 trials of that fold model
-under the same training and test times, including never-trained auxiliary
-code-0 trials. A filter that is undefined at a training time, recorded in
-`design_diagnostics`, leaves that grid row missing.
-
-Grid size grows with the square of the number of time bins: 50 bins give 2,500
-cells per condition and component, 250 bins give 62,500. Results are stored as
-trial-weighted condition means per subject, not per trial or fold:
-
-- `generalization(subject_index, condition, component, train_time, test_time,
-  expression, n_trials)`
-- `referenced_generalization(subject_index, condition, component, train_time,
-  test_time, raw_expression, reference_expression, expression, n_trials)`:
-  referenced components only; `expression = raw_expression -
-  reference_expression`, and `reference_expression` is the trial-weighted
-  mixture of fold offsets.
-
-`condition` is the `expression` group label and times are bin centers in
-milliseconds. As for referenced same-time expression, no trial-based SE is
-reported; use participants as the inferential unit. Turning generalization on
-or off changes the analysis configuration and requires `recompute="all"` for
-an existing result file.
+For every `estimate_*` method, changed settings (formula, prior, `bf_tests`,
+`bf_method`, `warmup`, `iterations`, `condition`, CV, `generalization`, trial
+selection, epoch preparation or seed) raise an error unless `recompute="all"`
+or another file is used. With `seed=None`, the first run
+draws a seed and stores it; later compatible runs reuse it.
 
 ## DuckDB tables
 
-Supporting tables:
+All files are long format with natural-log BFs, 95% posterior intervals
+(`lo`, `hi`), patterns in µV per original code unit, and no posterior draws.
+`time` is the bin center in milliseconds; channels are named, and
+`channels(channel, x, y)` gives plotting coordinates to join any pattern table.
+Tables named `<thing>_population` hold population-level results and
+`<thing>_subjects` one row per subject; the same name means the same columns
+in every file. BF tables exist only for requested tests.
 
-- `analysis(schema_version, mveeg_version, seed, config, fingerprint, created, updated)`
+Supporting tables (all files):
+
+- `analysis(schema_version, mveeg_version, seed, config, fingerprint, created, updated)`;
+  `config` holds the formula, full prior, BF settings, sampler settings and
+  seed
 - `subjects(subject_index, status, fingerprint, reason, updated)`
-- `trials(subject_index, epoch_index, training_group, expression_group, <post-transform metadata>)`
-- `predictors(predictor, term, role, penalty)`
+- `trials(subject_index, epoch_index, <post-transform metadata>)`; the
+  expression file inserts `fold` (1 to `folds`, the fold that scored the
+  trial) after `epoch_index`
+- `predictors(predictor, role)`, `role` is `component` or `condition` (the
+  condition column)
 - `channels(channel, x, y)`
 - `time_bins(time, start, end)` in milliseconds
+- `priors(class, distribution, median, factor, eta)`, one row per prior class;
+  `median` in µV per code SD (`fit_subjects()` and `fit_group()` files only;
+  expression uses no prior)
 
-Primary results:
+Group file (`fit_group()`):
 
-- `coefficients(subject_index, time, channel, predictor, beta)`
-- `pattern_expression(subject_index, epoch_index, time, component, expression_group, expression, fold)`
-- `design_diagnostics(subject_index, fold, diagnostic, predictor, value, threshold, status, message)`
-- `covariance_diagnostics(subject_index, fold, time, n_train_trials, n_channels, rank, condition_number, log_determinant, shrinkage, status)`
-- `generalization` and `referenced_generalization`, only with
-  `generalization=True` (see [Temporal generalization](#temporal-generalization))
+| Table | Columns |
+| --- | --- |
+| `patterns_population` | time, channel, predictor, mean, sd, lo, hi |
+| `patterns_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
+| `deviations_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
+| `sizes_population` | time, predictor, class, mean, lo, hi |
+| `r2_population` | time, level, measure, component, mean, lo, hi |
+| `similarity_population` | time, component_a, component_b, measure, mean, lo, hi |
+| `bayes_factors_population` | time, test, component, component_b, log_bf |
+| `noise_scales_subjects` | subject_index, time, scale |
+| `diagnostics_population` | time, parameter, effective_draws |
 
-`predictors.role` is `intercept`, `component`, or `condition`. Coefficients
-include all three roles; pattern expression includes components only.
+Subject file (`fit_subjects()`):
 
-`condition_pattern_expression` is a DuckDB view over the epoch expression rows.
-It reports `subject_index`, expression group as `condition`, component, time,
-mean, SD, SE, and distinct epoch count. Other summaries are intentionally not stored.
-Time-window averaging, GFP normalization, group topographies, inferential
-models, and plotting belong in downstream R code using `coefficients`,
-`predictors`, and `channels`.
+| Table | Columns |
+| --- | --- |
+| `patterns_subjects` | subject_index, time, channel, predictor, mean, sd, lo, hi |
+| `sizes_subjects` | subject_index, time, predictor, class, mean, lo, hi |
+| `r2_subjects` | subject_index, time, measure, component, mean, lo, hi |
+| `bayes_factors_subjects` | subject_index, time, test, component, log_bf |
+| `diagnostics_subjects` | subject_index, time, parameter, effective_draws |
+| `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
 
-## Incremental execution
+Expression file (`estimate_expression()`):
 
-With `seed=None`, the first run generates and stores a seed; compatible later
-runs reuse it. Configuration changes error unless `recompute="all"` atomically
-replaces the analysis.
+| Table | Columns |
+| --- | --- |
+| `expression_subjects` | subject_index, epoch_index, time, component, expression |
+| `generalization_subjects` | subject_index, condition, component, train_time, test_time, expression, n_trials |
+| `channel_noise_subjects` | subject_index, time, noise_sd, n_channels |
+| `design_diagnostics` | subject_index, diagnostic, predictor, value, threshold, status, message |
 
-- `never` computes missing or failed subjects and reuses completed subjects.
-- `changed` additionally recomputes subjects whose manifest files or derived
-  metadata values changed.
-- `all` recomputes every manifest subject.
+Details:
 
-Each subject is committed transactionally. A failure records its reason in
-`subjects` without partial result rows, then raises immediately with the
-subject identifier; later subjects are not attempted. A later call reuses
-completed subjects and retries failed and not-yet-attempted subjects. Model
-comparison, time smoothing, Bayesian estimation, and cross-subject
-hierarchical models are outside the 0.3 contract.
+- **Expression.** `expression_subjects` has one held-out score per trial,
+  bin and component. `generalization_subjects` (only with
+  `generalization=True`) is the mean score of a condition's `n_trials`
+  trials when the model trained at `train_time` scores `test_time`.
+  `channel_noise_subjects` is the subject's channel noise SD in µV (RMS over
+  channels) per bin, from all training trials.
+- **Patterns.** `patterns_population` is in µV per code unit at the average
+  noise level (geometric mean over subjects). `patterns_subjects` and
+  `deviations_subjects` are in each subject's own µV: a subject's pattern is
+  `scale x (population + deviation)`, with `scale` from
+  `noise_scales_subjects`. Deviations exist only for components in the
+  subject term. `mean` and `sd` are exact posterior moments; `lo` and `hi`
+  are Monte Carlo quantiles.
+- **Sizes.** Pattern sizes in µV per code SD, the unit of the prior.
+  `class` is the prior class (`population`, `random`, `condition` in the
+  hierarchical file; `component`, `condition` in the subject file).
+  Condition sizes use the condition column as `predictor`; in the
+  hierarchical file, the subject-level condition patterns use
+  `subject:<column>`. The hierarchical file also has class `individual`
+  for each component in the subject term: the size of one person's whole
+  pattern (population plus deviation, shared or not), computed in each
+  posterior draw as `sqrt(population² + random²)`. It matches the
+  `individual` BF, as `population` matches the `population` BF. Sizes are
+  never negative, so their intervals do not test an effect; the BFs do.
+- **R².** Proportions (0–1). `measure` is `total` (empty `component`),
+  `unique` or `marginal`; `level` is `population` or `individual`. Without subject terms
+  the two levels are equal.
+- **Similarity.** `measure` is `population`, `within_person` or
+  `random_correlation`; the last two only with `|`.
+- **BFs.** `test` is a requested test name; `component_b` is set only for
+  `random_correlation` and `population_correlation`.
+- **Diagnostics.** One row per sampled parameter, named `class[predictor]`
+  (for example `population[color]`, `random_correlation[color,number]`).
+  `effective_draws` is the effective number of posterior draws. If it is
+  low, rerun with a larger `iterations`.
+- **Design diagnostics.** Condition number of the intercept plus
+  components, and the condition-level condition number with a condition term.
 
-Common transaction, version, fixed-column, and unitless channel-coordinate
-rules are documented once in the [DuckDB result contract](results.md).
+Time-window averaging, topographic plots and group statistics on subject
+patterns belong in downstream code. Common transaction, version, fixed-column
+and channel-coordinate rules are documented once in the
+[DuckDB result contract](results.md).
 
 ## Dataset-level subject selection
 
 Record shared exclusions once after preprocessing and manual review with
 `prep.open_pipeline(dataset).select_subjects(exclude={"4001": "Poor signal"})`.
-This pipeline automatically reads the saved exclusions on every execution;
-no additional analysis configuration is needed. Excluded subjects remain in
-`subject_indices`, but are skipped before loading or fitting. Existing results
-are retained with `recompute="never"` and deleted with `"changed"` or `"all"`.
-See [the review workflow](quality.md#subject-selection-after-review) and
+Every `estimate_*` method reads the saved exclusions on every run; excluded
+subjects remain in `subject_indices` but are skipped before loading or
+fitting. In the subject and expression files, their results are kept with `recompute="never"` and deleted with
+`"changed"` or `"all"`. In the hierarchical file, a changed subject set
+refits the pooled model with `"changed"` or `"all"`. See
+[the review workflow](quality.md#subject-selection-after-review) and
 [the result contract](results.md#dataset-level-subject-exclusions).

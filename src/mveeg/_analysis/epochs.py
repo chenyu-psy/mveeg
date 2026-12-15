@@ -6,6 +6,8 @@ import mne
 import numpy as np
 import pandas as pd
 
+from .topography import build_topography_coord_table
+
 
 def channels_to_drop(
     epochs: mne.BaseEpochs,
@@ -61,3 +63,32 @@ def average_time_bins(data: np.ndarray, masks: np.ndarray) -> np.ndarray:
     if data.ndim != 3 or masks.ndim != 2 or data.shape[2] != masks.shape[1]:
         raise ValueError("Data and time-bin masks have incompatible shapes.")
     return np.stack([data[:, :, mask].mean(axis=2) for mask in masks], axis=2)
+
+
+def prepare_subject_epochs(
+    epochs: mne.BaseEpochs,
+    rows: np.ndarray,
+    *,
+    crop: list[float | None] | None,
+    time_bin: int,
+    drop_channel_types: list[str],
+    drop_channels: list[str],
+) -> tuple[np.ndarray, pd.DataFrame, pd.DataFrame]:
+    """Apply ``prepare_epochs()`` settings to the selected trials of one subject.
+
+    Drops channels and crops ``epochs`` in place, then averages the ``rows``
+    trials within time bins. Returns the ``trials x channels x bins`` data in
+    volts, as MNE stores it, the time-bin table and the channel table.
+    """
+
+    drop = channels_to_drop(
+        epochs, drop_channel_types=drop_channel_types, drop_channels=drop_channels
+    )
+    if drop:
+        epochs.drop_channels(drop)
+    if crop is not None:
+        epochs.crop(tmin=crop[0], tmax=crop[1], include_tmax=True)
+    time_bins, masks = build_time_bins(epochs.times, time_bin)
+    data = average_time_bins(epochs.get_data(copy=True)[rows], masks)
+    channels = build_topography_coord_table(info=epochs.info, channels=list(epochs.ch_names))
+    return data, time_bins, channels

@@ -15,8 +15,9 @@ parts your study needs.
   Epochs.
 - Identify unusable trials with study-defined checks, AutoReject, and manual
   review.
-- Run multivariate decoding or linear encoding, each with temporal
-  generalization.
+- Run multivariate decoding with temporal generalization, or Bayesian encoding
+  models that estimate population and per-subject EEG patterns with Bayes
+  factors and score each trial's expression of those patterns.
 - Keep trial IDs, metadata, and processing settings together from preparation
   to results.
 
@@ -125,16 +126,15 @@ pipeline.transform_metadata(
     color=lambda frame: frame["color_count"].gt(0).astype(float),
     number=lambda frame: frame["number_count"].gt(0).astype(float),
 )
-pipeline.encode(
-    formula="1 + color + number",
-    target="condition",
-    conditions={"color": ["color"], "number": ["number"], "both": ["both"]},
-    file="results/encoding.duckdb",
+pipeline.fit_group(
+    formula="color + number + (color + number | subject)",
+    bf_tests=["population", "random"],
+    file="results/group.duckdb",
 )
 ```
 
-The result file contains model coefficients, trial-level component scores, and
-diagnostics that help identify unstable fits.
+The result file contains population and per-subject patterns with 95%
+intervals, Bayes factors for the requested tests, and fit diagnostics.
 
 ## Documentation
 
