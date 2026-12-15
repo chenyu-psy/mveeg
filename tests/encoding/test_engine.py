@@ -434,7 +434,7 @@ def test_residual_basis_is_orthogonal_to_theory_with_equal_condition_weights():
 
 
 def test_variance_explained_matches_truth_with_correlated_codes():
-    """R² of a well-measured subject: total and unique R² against the true values."""
+    """R² of a well-measured subject: total, unique and marginal R² against the true values."""
     rng = np.random.default_rng(4)
     n, p = 3000, 8
     X = rng.normal(size=(n, 2)) @ np.linalg.cholesky([[1, 0.7], [0.7, 1]]).T
@@ -449,7 +449,11 @@ def test_variance_explained_matches_truth_with_correlated_codes():
     r2 = variance_explained(model, draws, C, np.random.default_rng(2))
     G = beta @ np.linalg.solve(Sigma, beta.T)
     total = np.sum(G * C[0]) + p
-    truth = [np.sum(G * C[0]), *(np.diag(G) / np.diag(np.linalg.inv(C[0])))]
+    truth = [
+        np.sum(G * C[0]),
+        *(np.diag(G) / np.diag(np.linalg.inv(C[0]))),
+        *(np.diag(C[0] @ G @ C[0]) / np.diag(C[0])),
+    ]
     assert r2["population"].mean(0) == pytest.approx(np.array(truth) / total, rel=0.1)
     # Without subject terms the individual level is the population level.
     assert np.array_equal(r2["individual"], r2["population"])
@@ -476,8 +480,9 @@ def test_variance_explained_separates_population_and_individual_patterns():
     lo, hi = np.percentile(r2["individual"][:, 0], [2.5, 97.5])
     assert lo < truth < hi
     assert r2["population"][:, 0].mean() < 0.1 * truth
-    # One component: its unique R² is the total.
+    # One component: its unique and marginal R² are the total.
     assert np.allclose(r2["individual"][:, 1], r2["individual"][:, 0])
+    assert np.allclose(r2["individual"][:, 2], r2["individual"][:, 0])
 
 
 def test_saved_log_posterior_equals_recomputation():

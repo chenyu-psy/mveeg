@@ -516,7 +516,7 @@ def _interval_row(values) -> dict[str, float]:
 
 
 def _r2(full: Model, draws, settings: FitSettings, code_cov, seed: int) -> list[dict]:
-    """Total R² of the slopes and unique R² of each component, noise metric.
+    """Total R² of the slopes, unique and marginal R² of each component, noise metric.
 
     Hierarchical fits report the population and the individual level (a
     person's own pattern, averaged over persons); a subject fit reports its
@@ -532,7 +532,9 @@ def _r2(full: Model, draws, settings: FitSettings, code_cov, seed: int) -> list[
     rows = []
     for level in levels:
         values = np.concatenate([part[level] for part in parts])
-        names = [("total", None)] + [("unique", comp) for comp in settings.components]
+        names = [("total", None)]
+        names += [("unique", comp) for comp in settings.components]
+        names += [("marginal", comp) for comp in settings.components]
         for j, (measure, comp) in enumerate(names):
             row = {"measure": measure, "component": comp, **_interval_row(values[:, j])}
             rows.append({"level": level, **row} if settings.level == "hierarchical" else row)
