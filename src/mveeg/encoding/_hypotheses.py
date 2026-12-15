@@ -296,7 +296,8 @@ def fit_contrast(
     priors: dict[str, LogNormal],
     prior_scale: float,
     test: str,
-    n_steps: int,
+    warmup: int,
+    iterations: int,
     seed: int,
 ) -> dict[str, float]:
     """Estimate, 95% interval, evidence and diagnostics of one contrast in one bin or segment.
@@ -350,7 +351,7 @@ def fit_contrast(
         bf_method="draws",
     )
     full = Model(BinStats(A, Bn, Cn.sum(0), int((n - 1).sum()), 1), _full_spec(settings, noise))
-    draws, ess = posterior_sample(full, n_steps, seed=seed)
+    draws, ess = posterior_sample(full, warmup, iterations, seed=seed)
     draws = draws[:: max(1, len(draws) // _BF_DRAWS)]
 
     # Given the variances, beta is t(n_eff) (one channel) with scale sqrt(var Q / nu).

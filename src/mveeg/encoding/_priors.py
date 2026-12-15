@@ -1,4 +1,4 @@
-"""Public prior objects for the Bayesian slope models."""
+"""Public prior objects for the Bayesian pattern models."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def lognormal(*, median: float = 0.5, factor: float = 10.0) -> LogNormal:
 
 
 def lkj(eta: float = 1.0) -> LKJ:
-    """LKJ(eta) prior on a correlation matrix of slope patterns.
+    """LKJ(eta) prior on a correlation matrix of patterns.
 
     ``eta=1`` is uniform over correlation matrices; larger values favor
     correlations near 0.
