@@ -806,14 +806,16 @@ def variance_explained(
     Sigma^-1, so the residual variance of a person is p. Subject deviations enter
     through their expectation over persons, E[d_i' Sigma^-1 d_j] = p H_ij (as in
     ``within_similarity``). With ``code_cov`` (S, m, m) = A_s / n_s, subject s's
-    explained variance of a set of columns is sum_ij G_ij C_s,ij, and component k
-    alone explains G_kk / (C_s^-1)_kk: the drop in explained variance when k is
+    explained variance of a set of columns is sum_ij G_ij C_s,ij. Component k's
+    unique part is G_kk / (C_s^-1)_kk: the drop in explained variance when k is
     removed and the other columns take over what they can (exact in least
-    squares). The denominator is everything the person's pattern explains, slopes
+    squares). Its marginal part is (C_s G C_s)_kk / C_s,kk: what code k explains
+    by itself, the slopes' signal projected on code k alone. The denominator is everything the person's pattern explains, slopes
     and condition columns, plus p. Values are averaged over subjects.
 
-    Returns {"population": (n, K + 1), "individual": (n, K + 1)}, columns total R²
-    of the slopes then the unique R² of each slope. Without subject terms both
+    Returns {"population": (n, 2K + 1), "individual": (n, 2K + 1)}, columns total
+    R² of the slopes, then the unique R² of each slope, then the marginal R² of
+    each slope. Without subject terms both
     levels are the same.
     """
     K, p, m = model.stats.K, model.p, model.m
@@ -840,13 +842,23 @@ def variance_explained(
             R[:, :ms, :ms] = ws @ ws.transpose(0, 2, 1)
         Gi[:, model.b[:, None], model.b[None]] += p * sd[:, :, None] * sd[:, None, :] * R
     C = np.asarray(code_cov)
-    c_alone = 1 / np.diagonal(np.linalg.inv(C), axis1=1, axis2=2)[:, :K]  # (S, K)
+    c_unique = 1 / np.diagonal(np.linalg.inv(C), axis1=1, axis2=2)[:, :K]  # (S, K)
+    Ck = C[:, :K, :K]
+    c_var = np.diagonal(Ck, axis1=1, axis2=2)  # (S, K)
     total = np.einsum("nij,sij->ns", Gi, C) + p
     out = {}
     for level, Gl in (("population", G), ("individual", Gi)):
-        slopes = np.einsum("nij,sij->ns", Gl[:, :K, :K], C[:, :K, :K])
-        alone = np.diagonal(Gl, axis1=1, axis2=2)[:, None, :K] * c_alone[None]
-        out[level] = np.column_stack([(slopes / total).mean(1), (alone / total[..., None]).mean(1)])
+        Gk = Gl[:, :K, :K]
+        slopes = np.einsum("nij,sij->ns", Gk, Ck)
+        unique = np.diagonal(Gl, axis1=1, axis2=2)[:, None, :K] * c_unique[None]
+        marginal = np.einsum("ski,nij,skj->nsk", Ck, Gk, Ck) / c_var[None]
+        out[level] = np.column_stack(
+            [
+                (slopes / total).mean(1),
+                (unique / total[..., None]).mean(1),
+                (marginal / total[..., None]).mean(1),
+            ]
+        )
     return out
 
 
