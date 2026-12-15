@@ -143,9 +143,28 @@ The formula lists component codes on the right-hand side only:
 formula = "color + number + load"
 ```
 
-Numeric additive terms, products `a:b`, and two-way `a * b`
-(`a + b + a:b`) are supported. A response (`y ~`), `0`/`-1`, functions,
-powers and automatic category coding are rejected. The component codes plus
+Only numeric additive terms are supported. A response (`y ~`), `0`/`-1`,
+interaction terms (`a:b`, `a * b`), functions, powers and automatic category
+coding are rejected.
+
+Each term is a component with its own pattern, so there are no interaction
+terms. If the theory predicts a pattern for a combination of codes, for
+example a binding process active only when both features are stored, give it
+its own code:
+
+```python
+pipeline.transform_metadata(
+    color=lambda x: x["color_count"].gt(0).astype(float),
+    number=lambda x: x["number_count"].gt(0).astype(float),
+    binding=lambda x: x["color"] * x["number"],
+)
+formula = "color + number + binding"
+```
+
+To test whether a pattern's strength depends on another factor, use
+[`test_hypothesis()`](#hypotheses-on-expression) on expression scores.
+
+The component codes plus
 the intercept must not be aliased in the selected trials: if, for example,
 every condition shows color, number or both, `color + number - both` equals
 the intercept and the patterns cannot be separated. mveeg stops with the exact
@@ -550,7 +569,8 @@ example `"COLOR - NUMBER > 0"`. Names that are not plain identifiers, such as
 - with `formula`, terms of a regression of the condition means on
   condition-level columns (conditions weighted equally), for example
   `formula="color_count"` and `"color_count = 0"` for the effect of color
-  count.
+  count. Unlike slope formulas, hypothesis formulas accept products (`a:b`,
+  `a * b`) for interactions between condition-level columns.
 
 `by` repeats the test within each level of one or more columns, and
 `conditions` restricts it to some conditions. Columns used by a hypothesis
@@ -743,8 +763,7 @@ Details:
   `effective_draws` is the effective number of posterior draws. If it is
   low, rerun with a larger `iterations`.
 - **Design diagnostics.** Condition number of the intercept plus
-  components, trial counts of interaction cells (warning below 20), and the
-  condition-level condition number with a condition term.
+  components, and the condition-level condition number with a condition term.
 
 Time-window averaging, topographic plots and group statistics on subject
 patterns belong in downstream code. Common transaction, version, fixed-column

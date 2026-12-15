@@ -55,12 +55,11 @@ from mveeg.prep import open_pipeline
 
 def test_formula_parses_theory_subject_and_condition_terms():
     parsed = parse_formula(
-        "a * b + c + (a + b | subject) + (1 | condition)",
+        "a + b + c + (a + b | subject) + (1 | condition)",
         hierarchical=True,
         allowed_predictors={"a", "b", "c", "condition"},
     )
-    assert parsed.components == ("a", "b", "a:b", "c")
-    assert parsed.interactions == ("a:b",)
+    assert parsed.components == ("a", "b", "c")
     assert parsed.random == ("a", "b")
     assert parsed.correlated
     assert parsed.condition == "condition"
@@ -91,6 +90,19 @@ def test_formula_parses_theory_subject_and_condition_terms():
 def test_formula_rejects_unsupported_terms(formula, message):
     with pytest.raises(ValueError, match=message):
         parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b", "condition"})
+
+
+@pytest.mark.parametrize("formula", ["a + b + a:b", "a * b", "a + (a:b | subject)"])
+def test_slope_formula_rejects_interaction_terms(formula):
+    with pytest.raises(ValueError, match="is not supported"):
+        parse_formula(formula, hierarchical=True, allowed_predictors={"a", "b"})
+
+
+def test_hypothesis_formula_allows_products():
+    parsed = parse_formula(
+        "a * b + c", hierarchical=False, allowed_predictors={"a", "b", "c"}, products=True
+    )
+    assert parsed.components == ("a", "b", "a:b", "c")
 
 
 def test_condition_codes_must_be_constant_within_condition():
