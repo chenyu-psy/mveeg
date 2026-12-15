@@ -126,10 +126,10 @@ pipeline.transform_metadata(
     color=lambda frame: frame["color_count"].gt(0).astype(float),
     number=lambda frame: frame["number_count"].gt(0).astype(float),
 )
-pipeline.estimate_hierarchical_slopes(
+pipeline.fit_group(
     formula="color + number + (color + number | subject)",
     bf_tests=["population", "random"],
-    file="results/slopes.duckdb",
+    file="results/group.duckdb",
 )
 ```
 

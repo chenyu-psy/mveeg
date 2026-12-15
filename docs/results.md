@@ -12,7 +12,7 @@ Each `analysis` table contains separate columns:
 - `mveeg_version`, the package version that created the analysis.
 
 Decoding result schema is currently 2 and Encoding result schema is currently
-2 (mveeg 0.5.0, Bayesian slopes and expression). Schema versions change only for incompatible
+2 (mveeg 0.5.0, Bayesian pattern models and expression). Schema versions change only for incompatible
 stored-format changes. An Encoding file of another schema must be written to a
 new file or replaced with `recompute="all"`.
 
@@ -29,7 +29,7 @@ transaction. Failures retain a reason and no partial result rows.
 Preprocessing, Decoding, and Encoding stop on the first unhandled subject
 error. Result-producing model APIs record the failure before raising it;
 staged preprocessing datasets are aborted before the error is raised.
-`encoding.estimate_hierarchical_slopes()` is the exception: it pools all
+`encoding.fit_group()` is the exception: it pools all
 subjects into one fit, written in one transaction together with every
 subject's `complete` row, so a failure writes nothing and leaves an existing
 result unchanged.
@@ -37,8 +37,8 @@ result unchanged.
 ## Trials and fixed tables
 
 `trials` always begins with `subject_index, epoch_index` followed by the
-analysis-specific role columns (Encoding expression files add `fold`; slope
-files have none). Remaining experimental metadata is dynamic and preserves
+analysis-specific role columns (Encoding expression files add `fold`;
+`fit_subjects()` and `fit_group()` files have none). Remaining experimental metadata is dynamic and preserves
 its post-transform order. Decoding may restrict these dynamic columns
 with `store_metadata`; the fixed identity and role columns remain unchanged.
 Column types follow the dataset's [trial table](dataset.md#trial-table). Before
@@ -57,8 +57,8 @@ by name, so subjects may store them in a different order.
 
 See [Decoding](decoding.md) and [Encoding](encoding.md#duckdb-tables) for
 their full tables. Encoding writes three kinds of files: per-subject results
-from `estimate_subject_slopes()`, one pooled result from
-`estimate_hierarchical_slopes()`, and per-subject trial scores from
+from `fit_subjects()`, one pooled result from
+`fit_group()`, and per-subject trial scores from
 `estimate_expression()`. Table names ending in `_population` hold
 population-level results and names ending in `_subjects` one row per subject.
 
@@ -88,7 +88,7 @@ Result paths without a `.duckdb` suffix get one appended, so
 - `changed` also recomputes subjects whose dataset files or derived metadata changed;
 - `all` recomputes every requested subject and may reset an incompatible configuration.
 
-`encoding.estimate_hierarchical_slopes()` has no `never`: its fit is reused or
+`encoding.fit_group()` has no `never`: its fit is reused or
 refitted whole. `changed` reuses it when the settings and every subject's
 input fingerprint are unchanged and refits when the subject set or any
 subject's data changed; `all` always refits.
@@ -111,7 +111,7 @@ recompute.
 | `changed` | Deleted | Skipped |
 | `all` | Deleted | Skipped |
 
-For `encoding.estimate_hierarchical_slopes()`, excluding or restoring a
+For `encoding.fit_group()`, excluding or restoring a
 subject changes the pooled subject set, so `changed` and `all` refit the whole
 model without that subject; with everyone excluded, the run warns and leaves
 the file unchanged.
