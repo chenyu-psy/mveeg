@@ -252,7 +252,9 @@ def contrast_weights(
                 "mean, so a level alone cannot be tested against 0."
             )
         return w
-    parsed = parse_formula(formula, hierarchical=False, allowed_predictors=set(rows.columns))
+    parsed = parse_formula(
+        formula, hierarchical=False, allowed_predictors=set(rows.columns), products=True
+    )
     if parsed.condition is not None:
         raise ValueError("a hypothesis formula has no (1 | column) term.")
     codes = np.column_stack(

@@ -21,28 +21,17 @@ RESERVED_EXPRESSION_COLUMNS = {"fold"}
 class Formula:
     """Parsed slope formula.
 
-    ``components`` are the theory terms (numeric codes and their products),
-    ``random`` the components with subject deviations (a subset, in component
+    ``components`` are the theory terms (numeric codes, plus products ``a:b``
+    in hypothesis formulas), ``random`` the components with subject deviations (a subset, in component
     order), ``correlated`` whether those deviations may correlate (``|``) or
     are independent (``||``), and ``condition`` the optional condition column.
     """
 
     text: str
     components: tuple[str, ...]
-    interactions: tuple[str, ...]
     random: tuple[str, ...] = ()
     correlated: bool = False
     condition: str | None = None
-
-    @property
-    def factors(self) -> list[str]:
-        """Metadata columns that the theory terms read."""
-        names: list[str] = []
-        for component in self.components:
-            for factor in component.split(":"):
-                if factor not in names:
-                    names.append(factor)
-        return names
 
 
 def parse_formula(
@@ -50,10 +39,15 @@ def parse_formula(
     *,
     hierarchical: bool,
     allowed_predictors: set[str] | None = None,
+    products: bool = False,
 ) -> Formula:
     """Parse the RHS slope formula.
 
-    Theory terms: numeric additive terms, ``a:b`` and two-way ``a * b``.
+    Theory terms are numeric additive terms. Slope formulas have no products:
+    each term is a component with its own pattern, so a pattern for a
+    combination of codes needs its own code. ``products=True`` (hypothesis
+    formulas, a regression of condition means) also allows ``a:b`` and
+    two-way ``a * b``.
     ``(terms | subject)`` adds correlated subject deviations and
     ``(terms || subject)`` independent ones (hierarchical fits only).
     ``(1 | column)`` adds condition patterns for the levels of ``column``.
@@ -67,7 +61,6 @@ def parse_formula(
         raise ValueError("formula must contain only right-hand-side terms.")
 
     components: list[str] = []
-    interactions: list[str] = []
     random: list[str] | None = None
     correlated = False
     condition: str | None = None
@@ -85,7 +78,7 @@ def parse_formula(
                 if random is not None:
                     raise ValueError("formula may contain only one (... | subject) term.")
                 random_terms: list[str] = []
-                _parse_theory(lhs, random_terms, [], allowed_predictors, formula)
+                _parse_theory(lhs, random_terms, allowed_predictors, formula, products)
                 random = random_terms
                 correlated = bar == "|"
                 continue
@@ -114,7 +107,7 @@ def parse_formula(
             continue
         if any(token in term for token in ("(", ")", "|", "^")):
             raise ValueError(f"Unsupported formula term: {term!r}.")
-        _parse_theory(term, components, interactions, allowed_predictors, formula)
+        _parse_theory(term, components, allowed_predictors, formula, products)
 
     if not components:
         raise ValueError("formula must include at least one numeric component.")
@@ -130,7 +123,6 @@ def parse_formula(
     return Formula(
         text=text,
         components=tuple(components),
-        interactions=tuple(interactions),
         random=tuple(name for name in components if name in random),
         correlated=correlated,
         condition=condition,
@@ -182,9 +174,9 @@ def _is_column_name(text: str) -> bool:
 def _parse_theory(
     text: str,
     predictors: list[str],
-    interactions: list[str],
     allowed: set[str] | None,
     formula: str,
+    products: bool,
 ) -> None:
     def add(name: str) -> None:
         if name not in predictors:
@@ -197,6 +189,15 @@ def _parse_theory(
             raise ValueError("Intercepts are always estimated per subject; remove '0'/'-1'.")
         if any(token in term for token in ("(", ")", "|", "^")):
             raise ValueError(f"Unsupported formula term: {term!r}.")
+        if not products and ("*" in term or ":" in term):
+            raise ValueError(
+                f"{term!r}: slope formulas have no interaction terms; each term is a "
+                "component with its own pattern. If the theory predicts a pattern for "
+                "a combination of codes, give it its own code in transform_metadata() "
+                "(for example binding=lambda x: x['color'] * x['number']). To test "
+                "whether a pattern's strength depends on another factor, use "
+                "test_hypothesis() on expression scores."
+            )
         if "*" in term:
             factors = [factor.strip() for factor in term.split("*")]
             if len(factors) != 2 or any(factor == "" for factor in factors):
@@ -204,17 +205,11 @@ def _parse_theory(
             _require_factors(factors, allowed, formula)
             for factor in factors:
                 add(factor)
-            interaction = ":".join(factors)
-            add(interaction)
-            if interaction not in interactions:
-                interactions.append(interaction)
+            add(":".join(factors))
             continue
         factors = [factor.strip() for factor in term.split(":")]
         _require_factors(factors, allowed, formula)
-        name = ":".join(factors)
-        add(name)
-        if len(factors) > 1 and name not in interactions:
-            interactions.append(name)
+        add(":".join(factors))
 
 
 def _require_factors(factors: Sequence[str], allowed: set[str] | None, formula: str) -> None:
@@ -327,10 +322,8 @@ def build_design(
 
     columns = []
     for component in formula.components:
-        values = np.ones(len(metadata), dtype=float)
         try:
-            for factor in component.split(":"):
-                values *= metadata[factor].to_numpy(dtype=float)
+            values = metadata[component].to_numpy(dtype=float)
         except (TypeError, ValueError) as error:
             raise TypeError(
                 f"formula component {component!r} must contain numeric values."
@@ -418,9 +411,9 @@ def check_component_identifiability(codes: np.ndarray, names: list[str], *, cont
 
 
 def design_diagnostics(
-    subject: str, design: SubjectDesign, metadata: pd.DataFrame, formula: Formula
+    subject: str, design: SubjectDesign, formula: Formula
 ) -> pd.DataFrame:
-    """Conditioning and interaction-cell checks of one subject's design."""
+    """Conditioning checks of one subject's design."""
 
     rows = []
 
@@ -441,18 +434,6 @@ def design_diagnostics(
     block = np.column_stack([np.ones(len(design.codes)), design.codes])
     cond = np.linalg.cond(block)
     add("component_condition_number", cond, 1e8, cond > 1e8)
-    for interaction in formula.interactions:
-        factors = interaction.split(":")
-        for values, count in metadata.groupby(factors, dropna=False).size().items():
-            values = values if isinstance(values, tuple) else (values,)
-            add(
-                "interaction_cell_n_trials",
-                count,
-                20.0,
-                count < 20,
-                predictor=interaction,
-                message=",".join(f"{f}={v}" for f, v in zip(factors, values, strict=True)),
-            )
     if formula.condition is not None:
         theory = np.column_stack(
             [np.ones(len(design.conditions)), np.array(list(design.conditions.values()))]
