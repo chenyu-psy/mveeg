@@ -22,9 +22,10 @@ class Formula:
     """Parsed slope formula.
 
     ``components`` are the theory terms (numeric codes, plus products ``a:b``
-    in hypothesis formulas), ``random`` the components with subject deviations (a subset, in component
-    order), ``correlated`` whether those deviations may correlate (``|``) or
-    are independent (``||``), and ``condition`` the optional condition column.
+    in hypothesis formulas), ``random`` the components with subject
+    deviations (a subset, in component order), ``correlated`` whether those
+    deviations may correlate (``|``) or are independent (``||``), and
+    ``condition`` the optional condition column.
     """
 
     text: str
@@ -408,9 +409,7 @@ def check_component_identifiability(codes: np.ndarray, names: list[str], *, cont
     )
 
 
-def design_diagnostics(
-    subject: str, design: SubjectDesign, formula: Formula
-) -> pd.DataFrame:
+def design_diagnostics(subject: str, design: SubjectDesign, formula: Formula) -> pd.DataFrame:
     """Conditioning checks of one subject's design."""
 
     rows = []
