@@ -23,6 +23,12 @@ must be recomputed.
 - **Breaking:** encoding result schema 3. Files written by 0.4.x (schema 1)
   are rejected; write to a new file or pass `recompute="all"`. Tables are named
   `<thing>_population` and `<thing>_subjects`; see `docs/encoding.md`.
+- **Breaking:** encoding formulas reject interaction terms (`a:b`, `a * b`),
+  which 0.4.x accepted. Each formula term is a component with its own
+  pattern, and a product's pattern changes with the coding. Give a predicted
+  conjunction pattern its own code in `transform_metadata()`, and test
+  interactions of expression with `test_hypothesis()`, whose `formula` still
+  accepts products.
 - **Breaking:** new dependency `scipy>=1.13`.
 - Encoding `setup_cv()` gains `expression_only`, for trials that are scored
   but never used for fitting, for example conditions whose codes are undefined.
@@ -53,9 +59,11 @@ must be recomputed.
   `bf_method="draws"` (default) uses the full model's draws, plus one extra
   fit per component for `individual`; `"bridge"` fits each reduced model.
   A warning recommends `"bridge"` for correlation BFs you report.
-- **Effect sizes:** total and unique R² per component (`r2_population`, with
-  population and individual levels, and `r2_subjects`), pattern sizes, and
-  pattern similarity between components (`similarity_population`).
+- **Effect sizes:** total R² and, per component, unique and marginal R²
+  (`r2_population`, with population and individual levels, and
+  `r2_subjects`); marginal minus unique is the part a component shares with
+  the others. Also pattern sizes and pattern similarity between components
+  (`similarity_population`).
 - **Sampler length:** `warmup` (default 500, discarded) and `iterations`
   (default 1000, kept) in `fit_subjects()`, `fit_group()` and
   `test_hypothesis()`. With three or more components, a warning recommends
